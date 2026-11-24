@@ -42,6 +42,16 @@ OTP_EXPIRY_MINUTES = 10
 MAX_OTP_ATTEMPTS = 5
 
 
+def _lock_user_for_update(db: Session, user_id: int) -> User | None:
+    """Serialize security-sensitive operations for one user account."""
+    return db.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
 def normalize_email(email: str) -> str:
     """Normalize an email address."""
     return email.strip().lower()
@@ -66,6 +76,42 @@ def normalize_phone(phone: str) -> str:
         parsed,
         phonenumbers.PhoneNumberFormat.E164,
     )
+
+
+def _deliver_otp_or_expire(
+    db: Session,
+    *,
+    verification_code: UserVerificationCode,
+    user_id: int,
+    channel: str,
+    destination: str,
+    code: str,
+    purpose: str,
+) -> None:
+    """Keep an undelivered code unusable and return a sanitized failure."""
+    try:
+        deliver_verification_code(
+            channel=channel,
+            destination=destination,
+            code=code,
+            purpose=purpose,
+        )
+    except Exception as exc:
+        verification_code.verified_at = datetime.now(timezone.utc)
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+        logger.warning(
+            "OTP delivery failed for user_id=%s purpose=%s error_type=%s",
+            user_id,
+            purpose,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to deliver verification code. Please try again.",
+        ) from exc
 
 
 class SignupRequest(BaseModel):
@@ -218,6 +264,72 @@ class VerifyLoginOTPRequest(BaseModel):
 
         return self
 
+class PasswordResetRequest(BaseModel):
+    """Request a password-reset OTP."""
+
+    email: EmailStr | None = None
+    phone: str | None = Field(default=None, min_length=7, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> "PasswordResetRequest":
+        if self.email is None and not self.phone:
+            raise ValueError("Either email or phone is required.")
+        if self.email is not None and self.phone:
+            raise ValueError("Provide either email or phone, not both.")
+        return self
+
+
+class PasswordResetVerifyRequest(BaseModel):
+    """Verify a password-reset OTP before allowing password replacement."""
+
+    email: EmailStr | None = None
+    phone: str | None = Field(default=None, min_length=7, max_length=32)
+    code: str = Field(
+        ...,
+        min_length=6,
+        max_length=6,
+        pattern=r"^\d{6}$",
+    )
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> "PasswordResetVerifyRequest":
+        if self.email is None and not self.phone:
+            raise ValueError("Either email or phone is required.")
+        if self.email is not None and self.phone:
+            raise ValueError("Provide either email or phone, not both.")
+        return self
+
+
+class PasswordResetVerifyResponse(BaseModel):
+    """Successful password-reset OTP verification response."""
+
+    message: str
+    verified: bool
+
+
+class PasswordResetCompleteRequest(BaseModel):
+    """Complete a password reset with an OTP."""
+
+    email: EmailStr | None = None
+    phone: str | None = Field(default=None, min_length=7, max_length=32)
+    code: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
+    new_password: str = Field(..., min_length=12, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> "PasswordResetCompleteRequest":
+        if self.email is None and not self.phone:
+            raise ValueError("Either email or phone is required.")
+        if self.email is not None and self.phone:
+            raise ValueError("Provide either email or phone, not both.")
+        return self
+
+
+class PasswordResetResponse(BaseModel):
+    """Password reset response."""
+
+    message: str
+
+
 class VerificationRequest(BaseModel):
     """Request to generate a signup verification code."""
 
@@ -357,10 +469,14 @@ def signup(
     db.add(verification_code)
     db.commit()
 
-    deliver_verification_code(
+    _deliver_otp_or_expire(
+        db,
+        verification_code=verification_code,
+        user_id=user.id,
         channel=verification_channel,
         destination=verification_destination,
         code=verification_otp,
+        purpose="signup",
     )
 
     logger.info(
@@ -425,6 +541,18 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials.",
         )
+
+    # Serialize throttle checks and updates so concurrent failures cannot
+    # overwrite the per-user counter or race its initial insert.
+    user = _lock_user_for_update(db, user.id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials.",
+        )
+    identity_verified = (
+        user.email_verified if email is not None else user.phone_verified
+    )
 
     if is_login_locked(db, user_id=user.id):
         raise HTTPException(
@@ -581,17 +709,21 @@ def request_login_otp(
     db.add(verification_code)
     db.commit()
 
-    logger.info(
-        "Created login verification challenge for user_id=%s via %s",
-        user.id,
-        channel,
+    destination = user.email if channel == "email" else user.phone
+    _deliver_otp_or_expire(
+        db,
+        verification_code=verification_code,
+        user_id=user.id,
+        channel=channel,
+        destination=destination,
+        code=otp,
+        purpose="login",
     )
 
+    logger.info("Created login verification challenge for user_id=%s via %s", user.id, channel)
+
     return LoginOTPResponse(
-        message=(
-            "Login verification code generated. "
-            "Delivery provider integration is pending."
-        ),
+        message="Login verification code sent.",
     )
 
 
@@ -730,6 +862,267 @@ def verify_login_otp(
 
 
 @router.post(
+    "/password-reset/request",
+    response_model=PasswordResetResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def request_password_reset(
+    request: PasswordResetRequest,
+    db: Session = Depends(get_db),
+) -> PasswordResetResponse:
+    """Request a password-reset OTP without revealing account existence."""
+
+    email = normalize_email(str(request.email)) if request.email else None
+    phone = None
+    if request.phone:
+        try:
+            phone = normalize_phone(request.phone)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    if email is not None:
+        user = db.scalar(select(User).where(User.email == email))
+        channel = "email"
+    else:
+        user = db.scalar(select(User).where(User.phone == phone))
+        channel = "phone"
+
+    if user is None or not user.is_active:
+        return PasswordResetResponse(message="If the account exists, a password-reset code has been sent.")
+
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    now = datetime.now(timezone.utc)
+    try:
+        enforce_otp_request_limits(db, user_id=user.id, channel=channel, purpose="password_reset", now=now)
+    except OTPRateLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+
+    previous_codes = db.scalars(
+        select(UserVerificationCode).where(
+            UserVerificationCode.user_id == user.id,
+            UserVerificationCode.channel == channel,
+            UserVerificationCode.purpose == "password_reset",
+            UserVerificationCode.verified_at.is_(None),
+        )
+    ).all()
+    for previous_code in previous_codes:
+        previous_code.verified_at = now
+
+    otp = generate_otp()
+    verification_code = UserVerificationCode(
+        user_id=user.id,
+        channel=channel,
+        purpose="password_reset",
+        code_hash=hash_otp(otp),
+        expires_at=now + timedelta(minutes=OTP_EXPIRY_MINUTES),
+        attempts=0,
+    )
+    db.add(verification_code)
+    db.commit()
+
+    try:
+        deliver_verification_code(
+            channel=channel,
+            destination=user.email if channel == "email" else user.phone,
+            code=otp,
+            purpose="password_reset",
+        )
+    except Exception as exc:
+        verification_code.verified_at = datetime.now(timezone.utc)
+        db.commit()
+        logger.warning("Password-reset OTP delivery failed for user_id=%s", user.id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to deliver verification code. Please try again.",
+        ) from exc
+
+    return PasswordResetResponse(message="If the account exists, a password-reset code has been sent.")
+
+
+@router.post(
+    "/password-reset/verify",
+    response_model=PasswordResetVerifyResponse,
+)
+def verify_password_reset_otp(
+    request: PasswordResetVerifyRequest,
+    db: Session = Depends(get_db),
+) -> PasswordResetVerifyResponse:
+    """Verify the password-reset OTP without changing the password."""
+
+    email = normalize_email(str(request.email)) if request.email else None
+    phone = None
+
+    if request.phone:
+        try:
+            phone = normalize_phone(request.phone)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
+    if email is not None:
+        user = db.scalar(
+            select(User).where(User.email == email)
+        )
+        channel = "email"
+    else:
+        user = db.scalar(
+            select(User).where(User.phone == phone)
+        )
+        channel = "phone"
+
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid password reset request.",
+        )
+
+    verification_code = db.scalar(
+        select(UserVerificationCode)
+        .where(
+            UserVerificationCode.user_id == user.id,
+            UserVerificationCode.channel == channel,
+            UserVerificationCode.purpose == "password_reset",
+            UserVerificationCode.verified_at.is_(None),
+        )
+        .order_by(
+            UserVerificationCode.created_at.desc(),
+            UserVerificationCode.id.desc(),
+        )
+        .with_for_update()
+    )
+
+    if verification_code is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No active password-reset code found.",
+        )
+
+    now = datetime.now(timezone.utc)
+
+    if verification_code.expires_at <= now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Verification code has expired.",
+        )
+
+    if verification_code.attempts >= MAX_OTP_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Maximum verification attempts exceeded.",
+        )
+
+    if not verify_otp(
+        request.code,
+        verification_code.code_hash,
+    ):
+        verification_code.attempts += 1
+        db.commit()
+
+        remaining = (
+            MAX_OTP_ATTEMPTS
+            - verification_code.attempts
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Invalid verification code. "
+                f"{remaining} attempt(s) remaining."
+            ),
+        )
+
+    # Intentionally keep the code active here.
+    # /password-reset/complete consumes it after the user sets
+    # the new password.
+    db.commit()
+
+    logger.info(
+        "Verified password-reset OTP for user_id=%s via %s",
+        user.id,
+        channel,
+    )
+
+    return PasswordResetVerifyResponse(
+        message="OTP verified. You can now create a new password.",
+        verified=True,
+    )
+
+
+@router.post(
+    "/password-reset/complete",
+    response_model=PasswordResetResponse,
+)
+def complete_password_reset(
+    request: PasswordResetCompleteRequest,
+    db: Session = Depends(get_db),
+) -> PasswordResetResponse:
+    """Verify the reset OTP and replace the password atomically."""
+
+    try:
+        validate_password(request.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    email = normalize_email(str(request.email)) if request.email else None
+    phone = None
+    if request.phone:
+        try:
+            phone = normalize_phone(request.phone)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    if email is not None:
+        user = db.scalar(select(User).where(User.email == email))
+        channel = "email"
+    else:
+        user = db.scalar(select(User).where(User.phone == phone))
+        channel = "phone"
+
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid password reset request.")
+
+    verification_code = db.scalar(
+        select(UserVerificationCode)
+        .where(
+            UserVerificationCode.user_id == user.id,
+            UserVerificationCode.channel == channel,
+            UserVerificationCode.purpose == "password_reset",
+            UserVerificationCode.verified_at.is_(None),
+        )
+        .order_by(UserVerificationCode.created_at.desc(), UserVerificationCode.id.desc())
+        .with_for_update()
+    )
+    if verification_code is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active password-reset code found.")
+
+    now = datetime.now(timezone.utc)
+    if verification_code.expires_at <= now:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Verification code has expired.")
+    if verification_code.attempts >= MAX_OTP_ATTEMPTS:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Maximum verification attempts exceeded.")
+
+    if not verify_otp(request.code, verification_code.code_hash):
+        verification_code.attempts += 1
+        db.commit()
+        remaining = MAX_OTP_ATTEMPTS - verification_code.attempts
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid verification code. {remaining} attempt(s) remaining.")
+
+    verification_code.verified_at = now
+    user.password_hash = hash_password(request.new_password)
+
+    db.query(UserSession).filter(
+        UserSession.user_id == user.id,
+        UserSession.revoked_at.is_(None),
+    ).update({UserSession.revoked_at: now}, synchronize_session=False)
+    db.commit()
+
+    logger.info("Password reset completed for user_id=%s via %s", user.id, channel)
+    return PasswordResetResponse(message="Password reset successful. Please sign in with your new password.")
+
+
+@router.post(
     "/verification/request",
     response_model=VerificationResponse,
     status_code=status.HTTP_202_ACCEPTED,
@@ -833,8 +1226,17 @@ def request_verification_code(
     db.add(verification_code)
     db.commit()
 
-    # Delivery provider integration will be added later.
-    # Never return the OTP from the production API.
+    destination = user.email if request.channel == "email" else user.phone
+    _deliver_otp_or_expire(
+        db,
+        verification_code=verification_code,
+        user_id=user.id,
+        channel=request.channel,
+        destination=destination,
+        code=otp,
+        purpose=request.purpose,
+    )
+
     logger.info(
         "Created %s verification code for user_id=%s",
         request.channel,
@@ -842,10 +1244,7 @@ def request_verification_code(
     )
 
     return VerificationResponse(
-        message=(
-            "Verification code generated. "
-            "Delivery provider integration is pending."
-        ),
+        message="Verification code sent.",
     )
 
 
@@ -859,12 +1258,18 @@ def verify_verification_code(
 ) -> VerifyOTPResponse:
     """Verify a signup OTP."""
 
-    user = db.get(User, request.user_id)
+    user = _lock_user_for_update(db, request.user_id)
 
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found.",
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is inactive.",
         )
 
     verification_code = db.scalar(
@@ -879,6 +1284,7 @@ def verify_verification_code(
             UserVerificationCode.created_at.desc(),
             UserVerificationCode.id.desc(),
         )
+        .with_for_update()
     )
 
     if verification_code is None:

@@ -2,6 +2,7 @@ from fastapi.testclient import TestClient
 import pytest
 import main as menu_main
 from unittest.mock import MagicMock
+from sqlalchemy.engine import make_url
 
 from main import app
 from order_storage import (
@@ -9,12 +10,39 @@ from order_storage import (
     OrderStorageUnavailable,
     PostgresOrderRepository,
     get_order_repository,
+    normalize_database_url,
     request_fingerprint,
 )
 from migration_config import MENU_VERSION_TABLE, configure_migration_context
 
 
 TEST_MENU_SERVICE_KEY = "synthetic-menu-service-key-minimum-32-characters"
+
+
+def test_supabase_database_url_requires_tls():
+    normalized = make_url(normalize_database_url(
+        "postgresql://test_user:test_password@aws-0.pooler.supabase.com:5432/postgres"
+    ))
+
+    assert normalized.drivername == "postgresql+psycopg"
+    assert normalized.query["sslmode"] == "require"
+
+
+def test_supabase_database_url_preserves_verify_full():
+    normalized = make_url(normalize_database_url(
+        "postgres://test_user:test_password@db.example.supabase.co/postgres?sslmode=verify-full"
+    ))
+
+    assert normalized.query["sslmode"] == "verify-full"
+
+
+def test_local_database_url_keeps_local_ssl_defaults():
+    normalized = make_url(normalize_database_url(
+        "postgresql://test_user:test_password@localhost:5432/food_ordering_ci"
+    ))
+
+    assert normalized.drivername == "postgresql+psycopg"
+    assert "sslmode" not in normalized.query
 
 
 def test_menu_migrations_use_an_independent_version_table():
@@ -97,7 +125,10 @@ app.dependency_overrides[get_order_repository] = lambda: repository
 
 
 @pytest.fixture(autouse=True)
-def reset_repository():
+def reset_repository(monkeypatch):
+    # API tests use a deliberately synthetic key. They must not depend on a
+    # developer's local secret file or an exported environment variable.
+    monkeypatch.setattr(menu_main, "MENU_SERVICE_API_KEY", TEST_MENU_SERVICE_KEY)
     repository.orders.clear()
     repository.keys.clear()
     yield
@@ -193,7 +224,22 @@ def test_order_endpoints_fail_closed_when_service_key_is_not_configured(monkeypa
     response = client.post("/orders", json=valid_order())
 
     assert response.status_code == 503
-    assert response.json()["detail"] == "Order service authentication is not configured."
+    assert "MENU_SERVICE_API_KEY" in response.json()["detail"]
+    assert "at least 32 characters" in response.json()["detail"]
+
+
+def test_missing_menu_database_url_returns_actionable_health_response(monkeypatch):
+    monkeypatch.delenv("MENU_DATABASE_URL", raising=False)
+    get_order_repository.cache_clear()
+    repository_override = app.dependency_overrides.pop(get_order_repository)
+    try:
+        response = client.get("/health")
+    finally:
+        app.dependency_overrides[get_order_repository] = repository_override
+
+    assert response.status_code == 503
+    assert "MENU_DATABASE_URL" in response.json()["detail"]
+    assert "persisted orders" in response.json()["detail"]
 
 
 def test_valid_menu_request():
@@ -204,6 +250,34 @@ def test_valid_menu_request():
 
     assert response.status_code == 200
     assert response.json()["restaurant_name"] == "Test Restaurant"
+
+
+def test_restaurant_menu_has_a_complete_structured_catalog():
+    response = client.get("/", params={"subdomain": "test"})
+
+    assert response.status_code == 200
+    body = response.json()
+    items = body["items"]
+    categories = {item["category"] for item in items}
+    expected_categories = {
+        "Soups", "Vegetarian Starters", "Non-Vegetarian Starters",
+        "Tandoor and Grilled", "Indian Vegetarian Mains", "Indian Non-Vegetarian Mains",
+        "Dal and Lentils", "Biryani", "Rice and Pulao", "Chinese and Indo-Chinese",
+        "Breads and Rotis", "Salads and Accompaniments", "Burgers, Sandwiches and Wraps",
+        "Pizza and Pasta", "Breakfast", "Kids Menu", "Desserts", "Beverages",
+    }
+
+    assert len(items) >= 150
+    assert categories == expected_categories
+    assert len({item["id"] for item in items}) == len(items)
+    assert len({item["title"].casefold() for item in items}) == len(items)
+    assert all(isinstance(item["base_price"], (int, float)) and item["base_price"] > 0 for item in items)
+    assert all(isinstance(item["is_vegetarian"], bool) for item in items)
+    assert all(item["available"] is True and isinstance(item["tags"], list) for item in items)
+    original_items = {item["id"]: item for item in items if item["id"].startswith("item-00")}
+    assert set(original_items) == {"item-001", "item-002", "item-003", "item-004", "item-005"}
+    assert [variation["id"] for variation in original_items["item-001"]["variations"]] == ["regular", "large"]
+    assert [variation["price"] for variation in original_items["item-001"]["variations"]] == ["220", "280"]
 
 
 def test_valid_order_creation_and_total_calculation():

@@ -20,7 +20,7 @@ class Config(BaseSettings):
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
 
     # AI reliability.
-    AI_REQUEST_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
+    AI_REQUEST_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0)
     AI_MAX_CONCURRENT_REQUESTS: int = Field(default=8, gt=0)
 
     # Downstream HTTP reliability.
@@ -32,6 +32,9 @@ class Config(BaseSettings):
     DB_MAX_OVERFLOW: int = Field(default=10, ge=0)
     DB_POOL_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
     DB_POOL_RECYCLE_SECONDS: int = Field(default=1800, gt=0)
+
+    # Local manual-testing controls.
+    LOCAL_OTP_LOGGING: bool = False
 
     # Comma-separated frontend origins.
     FRONTEND_ORIGINS: str = "http://localhost:5173"

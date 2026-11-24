@@ -292,7 +292,7 @@ def get_current_state(
         )
 
     except Exception:
-        logger.exception(
+        logger.error(
             "Failed to retrieve state for authenticated session."
         )
 
@@ -402,7 +402,7 @@ def manual_add_to_cart(
         )
 
     except Exception:
-        logger.exception(
+        logger.error(
             "Unexpected error while adding item to authenticated cart."
         )
 
@@ -504,7 +504,7 @@ def manual_remove_from_cart(
         )
 
     except Exception:
-        logger.exception(
+        logger.error(
             "Unexpected error while removing item from authenticated cart."
         )
 
@@ -579,7 +579,7 @@ def manual_clear_cart(
         )
 
     except Exception:
-        logger.exception(
+        logger.error(
             "Unexpected error while clearing authenticated cart."
         )
 

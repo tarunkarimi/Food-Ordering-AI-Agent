@@ -107,18 +107,12 @@ test("reorder with AI sends the previous order through the AI chat flow", async 
 
   await page.goto("/");
 
-  const previousOrdersButton = page.getByRole("button", {
-    name: "Previous Orders",
-  });
-
-  await expect(previousOrdersButton).toBeVisible();
-
-  await previousOrdersButton.click();
+  await page.getByRole("link", { name: "My Orders", exact: true }).click();
 
   await expect(page.getByText(orderId)).toBeVisible();
 
   await page.getByRole("button", {
-    name: "Reorder with AI",
+    name: "Reorder with FoodAI",
   }).click();
 
   await expect(

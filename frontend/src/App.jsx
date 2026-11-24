@@ -1,19 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  Bot,
-  ShoppingCart,
-  Plus,
-  Minus,
-  Trash2,
-  Send,
-  Utensils,
-  CheckCircle2,
-  XCircle,
-  Loader2,
-} from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import "./App.css";
-import OrderHistoryPanel from "./components/OrderHistoryPanel";
-import OrderingIntelligencePanel from "./components/OrderingIntelligencePanel";
+import { GlobalFooter, GlobalNavigation } from "./components/GlobalNavigation";
+import { getMenuItemCategory } from "./utils/menu";
+import { apiRequest } from "./auth/auth";
+import { useBrowserRouter } from "./routing/useBrowserRouter";
+import {
+  AppLoadingState,
+  AssistantPage,
+  CartPage,
+  CheckoutPage,
+  DishDetailsPage,
+  HomePage,
+  MenuPage,
+  OrderConfirmationPage,
+  OrdersPage,
+  ProfilePage,
+} from "./pages/CustomerPages";
 
 const MENU_API = import.meta.env.VITE_MENU_API_URL || "/menu-api";
 const AI_API = import.meta.env.VITE_AI_API_URL || "";
@@ -48,73 +51,84 @@ async function fetchWithTimeout(
   }
 }
 
-function extractAssistantText(rawResponse) {
-  if (!rawResponse) return "";
+function normalizeAssistantContent(content) {
+  if (!content) return "";
 
-  const raw = String(rawResponse).trim();
-  const lines = raw.split(/\r?\n/);
+  let value = String(content).trim();
+  if (!value) return "";
 
-  for (const line of lines) {
-    if (!line.startsWith("data:")) continue;
+  // Extract the human-readable text from the older structured response.
+  const textMatch = value.match(
+    /['"]text['"]\s*:\s*(["'])([\s\S]*?)\1\s*,\s*['"]extras['"]\s*:/
+  );
 
-    const payload = line.replace(/^data:\s*/, "").trim();
-
-    if (!payload || payload === "[DONE]") continue;
-
-    try {
-      const outer = JSON.parse(payload);
-
-      if (typeof outer.content === "string") {
-        const content = outer.content;
-
-        const match = content.match(
-          /['"]text['"]\s*:\s*(["'])([\s\S]*?)\1\s*,\s*['"]extras['"]\s*:/
-        );
-
-        if (match && match[2]) {
-          return decodeEscapedText(match[2]).trim();
-        }
-
-        if (
-          !content.startsWith("[") &&
-          !content.startsWith("{")
-        ) {
-          return content.trim();
-        }
-      }
-
-      if (typeof outer.text === "string") {
-        return outer.text.trim();
-      }
-
-      if (typeof outer.message === "string") {
-        return outer.message.trim();
-      }
-    } catch {
-      // Continue.
-    }
+  if (textMatch && textMatch[2]) {
+    return decodeEscapedText(textMatch[2]).trim();
   }
 
+  // Convert raw menu-item/tool objects into readable assistant text.
+  const titleMatches = [
+    ...value.matchAll(
+      /(?:['"]?title['"]?\s*[:=]\s*['"]?)([^,'"}\]\r\n]+?)(?:['"]?\s*(?:,|}|]|$))/gi
+    ),
+  ]
+    .map((match) => match[1].trim())
+    .filter(Boolean);
+
+  const uniqueTitles = [...new Set(titleMatches)];
+
+  if (uniqueTitles.length > 0) {
+    if (uniqueTitles.length === 1) {
+      const priceMatch = value.match(
+        /(?:['"]?(?:base_price|price)['"]?\s*[:=]\s*['"]?)(\d+(?:\.\d+)?)/i
+      );
+
+      if (priceMatch) {
+        return `I recommend ${uniqueTitles[0]} (₹${Number(priceMatch[1]).toFixed(2)}).`;
+      }
+
+      return `I recommend ${uniqueTitles[0]}.`;
+    }
+
+    return `Here are some options I recommend: ${uniqueTitles.join(", ")}.`;
+  }
+
+  // JSON arrays/objects without a directly matched title.
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(value);
 
-    if (typeof parsed === "string") {
-      return parsed.trim();
-    }
+    const items = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.items)
+        ? parsed.items
+        : [parsed];
 
-    if (typeof parsed?.content === "string") {
-      return parsed.content.trim();
-    }
+    const titles = items
+      .map((item) => item?.title)
+      .filter((title) => typeof title === "string" && title.trim());
 
-    if (typeof parsed?.text === "string") {
-      return parsed.text.trim();
+    if (titles.length) {
+      const unique = [...new Set(titles.map((title) => title.trim()))];
+
+      return unique.length === 1
+        ? `I recommend ${unique[0]}.`
+        : `Here are some options I recommend: ${unique.join(", ")}.`;
     }
   } catch {
-    // Ignore.
+    // Not JSON; continue with normal text.
   }
 
-  return "";
+  // Never expose raw structured-looking objects to the user.
+  if (
+    (value.startsWith("{") || value.startsWith("[")) &&
+    /(?:id|title|variations|item_id)\s*[:=]/i.test(value)
+  ) {
+    return "I found a menu recommendation, but I couldn't format its details. Please try asking for a recommendation again.";
+  }
+
+  return value;
 }
+
 
 function decodeEscapedText(text) {
   if (!text) return "";
@@ -133,6 +147,24 @@ function decodeEscapedText(text) {
 }
 
 const NO_VARIATION_ID = "no_variant";
+
+function resolveRoute(path) {
+  const normalized = path.replace(/\/+$/, "") || "/";
+  const itemMatch = normalized.match(/^\/menu\/([^/]+)$/);
+  if (itemMatch) {
+    try { return { page: "dish", itemId: decodeURIComponent(itemMatch[1]) }; }
+    catch { return { page: "not-found" }; }
+  }
+  const orderMatch = normalized.match(/^\/orders\/([^/]+)$/);
+  if (orderMatch) {
+    try { return { page: "order-detail", orderId: decodeURIComponent(orderMatch[1]) }; }
+    catch { return { page: "not-found" }; }
+  }
+  if (["/", "/menu", "/cart", "/checkout", "/orders", "/assistant", "/profile"].includes(normalized)) {
+    return { page: normalized === "/" ? "home" : normalized.slice(1) };
+  }
+  return { page: "not-found" };
+}
 
 function canonicalVariationId(item, itemId) {
   const variation = item?.variation;
@@ -175,17 +207,24 @@ function canonicalVariationId(item, itemId) {
 
   return NO_VARIATION_ID;
 }
-function App() {
+
+function App({ authenticatedUser, onSignOut }) {
+  const { path, navigate } = useBrowserRouter();
+  const route = resolveRoute(path);
   const [menu, setMenu] = useState([]);
   const [restaurant, setRestaurant] =
     useState("Test Restaurant");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState("All");
+  const [sortOrder, setSortOrder] = useState("recommended");
   const [loadingMenu, setLoadingMenu] =
     useState(true);
   const [menuError, setMenuError] = useState("");
 
   const [cart, setCart] = useState([]);
-  const [variationModalItem, setVariationModalItem] = useState(null);
-  const [variationModalSelection, setVariationModalSelection] = useState(null);
+  const [selectedVariation, setSelectedVariation] = useState(null);
+  const [selectedVariationItemId, setSelectedVariationItemId] = useState(null);
+  const [variationQuantity, setVariationQuantity] = useState(1);
 
   const [messages, setMessages] = useState([
     {
@@ -201,10 +240,12 @@ function App() {
     useState(false);
 
   const [order, setOrder] = useState(null);
+  const [detailOrderResult, setDetailOrderResult] = useState(null);
+  const [cancellingOrderId, setCancellingOrderId] = useState(null);
+  const [orderActionError, setOrderActionError] = useState("");
   const [placingOrder, setPlacingOrder] =
     useState(false);
-  const [cancellingOrder, setCancellingOrder] =
-    useState(false);
+  const [checkoutError, setCheckoutError] = useState("");
 
   const [sessionId] = useState(() => {
     const existingSession =
@@ -225,6 +266,8 @@ function App() {
 
     return newSession;
   });
+
+  const checkoutIntentStorageKey = `food_agent_checkout_intent:${sessionId}`;
 
   const cartItemCount = useMemo(
     () =>
@@ -248,6 +291,36 @@ function App() {
     [cart]
   );
 
+  const categories = useMemo(() => {
+    const values = menu
+      .map(getMenuItemCategory)
+      .filter(Boolean);
+    return ["All", ...new Set(values)];
+  }, [menu]);
+
+  const visibleMenu = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return menu.filter((item) => {
+      const category = getMenuItemCategory(item);
+      const matchesCategory =
+        selectedCategory === "All" || category === selectedCategory;
+      const matchesSearch =
+        !query ||
+        [item.title, item.description, category, ...(Array.isArray(item.tags) ? item.tags : []), ...(Array.isArray(item.labels) ? item.labels : [])]
+          .filter(Boolean)
+          .some((value) => String(value).toLowerCase().includes(query));
+      return matchesCategory && matchesSearch;
+    });
+  }, [menu, searchQuery, selectedCategory]);
+
+  const sortedMenu = useMemo(() => {
+    const items = [...visibleMenu];
+    if (sortOrder === "name") return items.sort((a, b) => String(a.title).localeCompare(String(b.title)));
+    if (sortOrder === "price-low") return items.sort((a, b) => getItemPrice(a) - getItemPrice(b));
+    if (sortOrder === "price-high") return items.sort((a, b) => getItemPrice(b) - getItemPrice(a));
+    return items;
+  }, [visibleMenu, sortOrder]);
+
   useEffect(() => {
     async function initializeApp() {
       const loadedRestaurant = await loadMenu();
@@ -260,6 +333,35 @@ function App() {
 
     void initializeApp();
   }, [sessionId]);
+
+  const activeDish = route.page === "dish"
+    ? menu.find((item) => String(item.id) === String(route.itemId)) || null
+    : null;
+  const activeDishVariations = Array.isArray(activeDish?.variations) ? activeDish.variations : [];
+  const activeDishVariation = String(selectedVariationItemId) === String(route.itemId)
+    ? selectedVariation
+    : activeDishVariations[0] || null;
+
+  useEffect(() => {
+    if (route.page !== "order-detail") return undefined;
+    if (order?.order_id === route.orderId) return undefined;
+
+    let active = true;
+    apiRequest(`/api/orders/${encodeURIComponent(route.orderId)}`)
+      .then(async (response) => {
+        const data = await response.json();
+        if (!response.ok) throw new Error("We couldn’t find this order.");
+        if (active) setDetailOrderResult({ orderId: route.orderId, order: data, error: "" });
+      })
+      .catch((error) => { if (active) setDetailOrderResult({ orderId: route.orderId, order: null, error: error.message || "Order details are unavailable." }); });
+    return () => { active = false; };
+  }, [route.page, route.orderId, order?.order_id]);
+
+  const detailOrder = order?.order_id === route.orderId
+    ? order
+    : detailOrderResult && detailOrderResult.orderId === route.orderId ? detailOrderResult.order : null;
+  const detailOrderError = detailOrderResult && detailOrderResult.orderId === route.orderId ? detailOrderResult.error : "";
+  const detailOrderLoading = route.page === "order-detail" && !detailOrder && !detailOrderError;
 
   async function loadMenu() {
     try {
@@ -334,7 +436,7 @@ function App() {
 
       const data = await response.json();
 
-      const backendCart = data?.[0]?.cart;
+      const backendCart = data?.cart ?? data?.[0]?.cart;
 
       if (
         !backendCart ||
@@ -430,6 +532,7 @@ function App() {
       }
 
       await syncCartFromAI(sessionId);
+      return true;
     } catch (error) {
       console.warn("Cart update request failed.");
 
@@ -440,6 +543,7 @@ function App() {
           content: error.message,
         },
       ]);
+      return false;
     } finally {
       setCartUpdating(false);
     }
@@ -459,41 +563,38 @@ function App() {
     return Number(item?.base_price || 0);
   }
 
-  function openVariationModal(item) {
+  function openItemDetails(item) {
     const variations = getItemVariations(item);
+    setSelectedVariation(variations[0] || null);
+    setSelectedVariationItemId(item.id);
+    setVariationQuantity(1);
+    navigate(`/menu/${encodeURIComponent(item.id)}`);
+  }
 
-    if (!variations.length) {
-      addToCart(item);
+  function handleMenuAdd(item) {
+    if (getItemVariations(item).length) {
+      openItemDetails(item);
       return;
     }
-
-    setVariationModalItem(item);
-    setVariationModalSelection(variations[0] || null);
+    return addToCart(item);
   }
 
-  function closeVariationModal() {
-    if (cartUpdating) return;
-    setVariationModalItem(null);
-    setVariationModalSelection(null);
+  async function addFromDetails(item, quantity) {
+    const itemVariation = String(selectedVariationItemId) === String(item.id)
+      ? selectedVariation
+      : getItemVariations(item)[0] || null;
+    const selectedItem = itemVariation
+      ? { ...item, variation: itemVariation }
+      : item;
+    const added = await addToCart(selectedItem, quantity);
+    if (added) navigate("/cart");
   }
 
-  async function confirmVariationAdd() {
-    if (!variationModalItem || !variationModalSelection) return;
-
-    const item = variationModalItem;
-    const variation = variationModalSelection;
-
-    setVariationModalItem(null);
-    setVariationModalSelection(null);
-
-    await addToCart({ ...item, variation });
-  }
-
-  async function addToCart(item) {
-    await manualCartRequest(
+  async function addToCart(item, quantity = 1) {
+    return manualCartRequest(
       "add",
       item,
-      1
+      quantity
     );
   }
 
@@ -506,7 +607,7 @@ function App() {
   }
 
   async function removeFromCart(item) {
-    await manualCartRequest(
+    return manualCartRequest(
       "remove",
       item,
       Number(item.quantity || 1)
@@ -583,38 +684,116 @@ function App() {
         {
           method: "POST",
           headers: {
-            "Content-Type":
-              "application/json",
+            "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            user_message: message,
             session_id: sessionId,
-            restaurant_name:
-              restaurant,
-            subdomain: "test",
+            restaurant_name: restaurant,
+            subdomain: RESTAURANT_SUBDOMAIN,
+            user_message: message,
           }),
         },
-        60000
-      );
-
-      const rawResponse =
-        await response.text();
-
-      console.log(
-        "AI raw response:",
-        rawResponse
+        90000
       );
 
       if (!response.ok) {
         throw new Error(
-          `AI request failed: ${response.status}`
+          "The AI service is temporarily unavailable. Please try again."
         );
       }
 
-      const assistantText =
-        extractAssistantText(
-          rawResponse
-        );
+      if (!response.body) {
+        throw new Error("AI response stream is unavailable.");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let assistantText = "";
+      let streamError = "";
+
+      const processEvent = (eventText) => {
+        for (const line of eventText.split(/\r?\n/)) {
+          if (!line.startsWith("data:")) continue;
+
+          const payload = line
+            .replace(/^data:\s*/, "")
+            .trim();
+
+          if (!payload || payload === "[DONE]") continue;
+
+          try {
+            const data = JSON.parse(payload);
+
+            if (data?.type === "error") {
+              streamError =
+                typeof data.content === "string"
+                  ? data.content
+                  : "The AI service encountered an unexpected error.";
+              continue;
+            }
+
+            if (
+              (
+                data?.type === "AIMessage" ||
+                data?.type === "assistant"
+              ) &&
+              typeof data?.content === "string"
+            ) {
+              assistantText += data.content;
+              continue;
+            }
+
+            if (
+              typeof data?.content === "string" &&
+              data?.type !== "tool"
+            ) {
+              assistantText += data.content;
+              continue;
+            }
+
+            if (typeof data?.text === "string") {
+              assistantText += data.text;
+              continue;
+            }
+
+            if (typeof data?.message === "string") {
+              assistantText += data.message;
+            }
+          } catch {
+            // Ignore malformed SSE lines.
+          }
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+
+        if (done) break;
+
+        buffer += decoder.decode(value, {
+          stream: true,
+        });
+
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() || "";
+
+        for (const eventText of events) {
+          processEvent(eventText);
+        }
+      }
+
+      buffer += decoder.decode();
+
+      if (buffer.trim()) {
+        processEvent(buffer);
+      }
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+
+      assistantText = normalizeAssistantContent(assistantText);
 
       setMessages((previous) => [
         ...previous,
@@ -646,6 +825,7 @@ function App() {
     }
   }
 
+
   async function placeOrder() {
     if (
       cart.length === 0 ||
@@ -656,6 +836,44 @@ function App() {
 
     try {
       setPlacingOrder(true);
+      setCheckoutError("");
+
+      const cartFingerprint = JSON.stringify(
+        {
+          restaurant,
+          subdomain: RESTAURANT_SUBDOMAIN,
+          items: cart
+          .map((item) => ({
+            itemKey: item.item_key || item.key,
+            itemId: item.item_id || item.itemId,
+            quantity: Number(item.quantity || 0),
+            variationId: item.variation_id || item.variationId || null,
+          }))
+          .sort((left, right) => String(left.itemKey).localeCompare(String(right.itemKey))),
+        }
+      );
+      let checkoutIntent = null;
+      try {
+        checkoutIntent = JSON.parse(
+          sessionStorage.getItem(checkoutIntentStorageKey) || "null"
+        );
+      } catch {
+        checkoutIntent = null;
+      }
+      if (
+        !checkoutIntent ||
+        checkoutIntent.cartFingerprint !== cartFingerprint ||
+        typeof checkoutIntent.idempotencyKey !== "string"
+      ) {
+        checkoutIntent = {
+          cartFingerprint,
+          idempotencyKey: crypto.randomUUID(),
+        };
+        sessionStorage.setItem(
+          checkoutIntentStorageKey,
+          JSON.stringify(checkoutIntent)
+        );
+      }
 
       const response = await fetchWithTimeout(
         "/api/cart/checkout",
@@ -663,6 +881,7 @@ function App() {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
+            "Idempotency-Key": checkoutIntent.idempotencyKey,
           },
           body: JSON.stringify({
             confirm: true,
@@ -674,10 +893,35 @@ function App() {
         await response.json();
 
       if (!response.ok) {
+        if (response.headers.get("X-Checkout-Intent-Completed") === "true") {
+          sessionStorage.removeItem(checkoutIntentStorageKey);
+        }
         throw new Error("I couldn't place the order. Please try again.");
       }
 
-      setOrder(data);
+      if (
+        !data ||
+        typeof data !== "object" ||
+        data.success !== true ||
+        typeof data.order_id !== "string" ||
+        !data.order_id.trim() ||
+        data.status !== "confirmed" ||
+        typeof data.subtotal !== "number" ||
+        !Number.isFinite(data.subtotal) ||
+        data.subtotal < 0
+      ) {
+        throw new Error(
+          "The ordering service did not confirm this order. Your cart is still saved; please retry safely."
+        );
+      }
+
+      sessionStorage.removeItem(checkoutIntentStorageKey);
+
+      const confirmedOrder = {
+        ...data,
+        order_id: data.order_id.trim(),
+      };
+      setOrder(confirmedOrder);
 
       // The persistent checkout clears the server cart;
       // refresh the UI from that source of truth.
@@ -687,22 +931,19 @@ function App() {
         ...previous,
         {
           role: "assistant",
-          content: `Your order ${data.order_id} has been confirmed! ?? Your subtotal is ?${Number(
-            data.subtotal || 0
-          ).toFixed(2)}.`,
+          content: `Your order ${confirmedOrder.order_id} has been confirmed! \u{1F389} Your subtotal is \u20B9${confirmedOrder.subtotal.toFixed(2)}.`,
         },
       ]);
+      navigate(`/orders/${encodeURIComponent(confirmedOrder.order_id)}`);
     } catch (error) {
-      console.error(
-        "Order error:",
-        error
-      );
+      console.warn("Checkout request failed.");
+      setCheckoutError(error.message || "I couldn't place the order. Please try again.");
 
       setMessages((previous) => [
         ...previous,
         {
           role: "assistant",
-          content: `I couldn't place the order: ${error.message}`,
+          content: error.message,
         },
       ]);
     } finally {
@@ -710,16 +951,17 @@ function App() {
     }
   }
 
-  async function cancelOrder() {
-    if (!order || cancellingOrder) {
+  async function cancelOrder(targetOrder = order) {
+    if (!targetOrder || cancellingOrderId === targetOrder.order_id) {
       return;
     }
 
     try {
-      setCancellingOrder(true);
+      setOrderActionError("");
+      setCancellingOrderId(targetOrder.order_id);
 
       const response = await fetchWithTimeout(
-        `/api/cart/orders/${order.order_id}`,
+        `/api/cart/orders/${encodeURIComponent(targetOrder.order_id)}`,
         {
           method: "DELETE",
         }
@@ -732,14 +974,20 @@ function App() {
         throw new Error("I couldn't cancel the order. Please try again.");
       }
 
-      setOrder((previous) =>
-        previous
-          ? {
-              ...previous,
-              status: "cancelled",
-            }
-          : previous
-      );
+      if (
+        !data ||
+        data.success !== true ||
+        data.order_id !== targetOrder.order_id ||
+        data.status !== "cancelled"
+      ) {
+        throw new Error(
+          "The ordering service did not confirm cancellation. Your order status is unchanged."
+        );
+      }
+
+      const cancelledOrder = { ...targetOrder, status: data.status };
+      setOrder((previous) => previous?.order_id === targetOrder.order_id ? cancelledOrder : previous);
+      setDetailOrderResult({ orderId: targetOrder.order_id, order: cancelledOrder, error: "" });
 
       setMessages((previous) => [
         ...previous,
@@ -748,8 +996,10 @@ function App() {
           content: `Your order ${data.order_id} has been cancelled successfully.`,
         },
       ]);
+      return true;
     } catch (error) {
       console.warn("Order cancellation request failed.");
+      setOrderActionError(error.message || "I couldn't cancel the order. Please try again.");
 
       setMessages((previous) => [
         ...previous,
@@ -758,526 +1008,51 @@ function App() {
           content: error.message,
         },
       ]);
+      return false;
     } finally {
-      setCancellingOrder(false);
+      setCancellingOrderId(null);
     }
   }
 
+  let pageContent;
+  switch (route.page) {
+    case "home":
+      pageContent = <HomePage restaurant={restaurant} menu={menu} loading={loadingMenu} error={menuError} searchQuery={searchQuery} setSearchQuery={setSearchQuery} categories={categories} selectedCategory={selectedCategory} onCategory={setSelectedCategory} navigate={navigate} onDetails={openItemDetails} onAdd={handleMenuAdd} />;
+      break;
+    case "menu":
+      pageContent = <MenuPage restaurant={restaurant} items={sortedMenu} loading={loadingMenu} error={menuError} searchQuery={searchQuery} setSearchQuery={setSearchQuery} categories={categories} selectedCategory={selectedCategory} onCategory={setSelectedCategory} onDetails={openItemDetails} onAdd={handleMenuAdd} onRetry={loadMenu} sortOrder={sortOrder} setSortOrder={setSortOrder} />;
+      break;
+    case "dish":
+      pageContent = loadingMenu ? <AppLoadingState text="Loading dish details..." /> : <DishDetailsPage item={activeDish} selectedVariation={activeDishVariation} setSelectedVariation={(variation) => { setSelectedVariation(variation); setSelectedVariationItemId(activeDish?.id); }} quantity={variationQuantity} setQuantity={setVariationQuantity} onAdd={addFromDetails} navigate={navigate} />;
+      break;
+    case "cart":
+      pageContent = <CartPage cart={cart} cartCount={cartItemCount} menu={menu} subtotal={subtotal} updating={cartUpdating} onAdd={addToCart} onDecrease={decreaseQuantity} onRemove={removeFromCart} onClear={clearCart} navigate={navigate} />;
+      break;
+    case "checkout":
+      pageContent = <CheckoutPage cart={cart} subtotal={subtotal} placing={placingOrder} error={checkoutError} onPlaceOrder={placeOrder} navigate={navigate} />;
+      break;
+    case "orders":
+      pageContent = <OrdersPage navigate={navigate} onReorder={(orderId) => { void sendMessage(null, `Reorder order ${orderId}`); navigate("/assistant"); }} onCancel={cancelOrder} cancellingId={cancellingOrderId} actionError={orderActionError} />;
+      break;
+    case "order-detail":
+      pageContent = <OrderConfirmationPage order={detailOrder} loading={detailOrderLoading} error={detailOrderError} navigate={navigate} onCancel={cancelOrder} cancelling={cancellingOrderId === route.orderId} actionError={orderActionError} />;
+      break;
+    case "assistant":
+      pageContent = <AssistantPage restaurant={restaurant} messages={messages} input={input} setInput={setInput} sending={sending} onSend={sendMessage} />;
+      break;
+    case "profile":
+      pageContent = <ProfilePage user={authenticatedUser} onSignOut={onSignOut} />;
+      break;
+    default:
+      pageContent = <section className="not-found-page"><h1>We couldn’t find that page.</h1><p>Choose a destination to keep exploring FoodAI.</p><button type="button" className="primary-action" onClick={() => navigate("/")}>Go home <ArrowRight size={15} /></button></section>;
+  }
+
   return (
-    <>
-      <OrderingIntelligencePanel
-        restaurantName={restaurant}
-        subdomain={RESTAURANT_SUBDOMAIN}
-      />
-      <OrderHistoryPanel
-        onReorder={(orderId) =>
-          sendMessage(null, `Reorder order ${orderId}`)
-        }
-      />
-    <>
-      <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-icon">
-            <Utensils size={22} />
-          </div>
-
-          <div>
-            <h1>FoodAI</h1>
-            <span>
-              AI-powered food ordering
-            </span>
-          </div>
-        </div>
-
-        <div className="restaurant-status">
-          <span className="status-dot"></span>
-          {restaurant}
-        </div>
-      </header>
-
-      <main className="layout">
-        <section className="menu-section">
-          <div className="section-heading">
-            <div>
-              <p className="eyebrow">
-                TODAY'S MENU
-              </p>
-
-              <h2>
-                What are you craving?
-              </h2>
-            </div>
-
-            <div className="menu-count">
-              {menu.length} items
-            </div>
-          </div>
-
-          {loadingMenu ? (
-            <div className="loading">
-              <Loader2 className="spin" />
-              Loading menu...
-            </div>
-          ) : menuError ? (
-            <div className="loading">
-              <p>{menuError}</p>
-
-              <button
-                className="add-button"
-                onClick={loadMenu}
-              >
-                Try Again
-              </button>
-            </div>
-          ) : (
-            <div className="menu-grid">
-              {menu.map((item) => (
-                <article
-                  className="food-card"
-                  key={item.id}
-                >
-                  <div className="food-image">
-                    🍲
-                  </div>
-
-                  <div className="food-info">
-                    <h3>{item.title}</h3>
-
-                    <p>
-                      {item.description ||
-                        "Delicious food prepared fresh for you."}
-                    </p>
-
-                    <div className="food-bottom">
-                      <strong>
-                        {getItemVariations(item).length > 0
-                          ? `From ₹${Number(
-                              getItemVariations(item)[0]?.price ||
-                                item.base_price ||
-                                0
-                            ).toFixed(2)}`
-                          : `₹${getItemPrice(item).toFixed(2)}`}
-                      </strong>
-
-                      <button
-                        className="add-button"
-                        onClick={() =>
-                          openVariationModal(item)
-                        }
-                        disabled={
-                          cartUpdating
-                        }
-                      >
-                        <Plus size={17} />
-                        Add
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <aside className="right-panel">
-          <section className="chat-card">
-            <div className="card-header">
-              <div className="ai-avatar">
-                <Bot size={21} />
-              </div>
-
-              <div>
-                <h3>
-                  FoodAI Assistant
-                </h3>
-
-                <span>
-                  Online • Ready to order
-                </span>
-              </div>
-            </div>
-
-            <div className="messages">
-              {messages.map(
-                (message, index) => (
-                  <div
-                    key={index}
-                    className={`message ${
-                      message.role ===
-                      "user"
-                        ? "user-message"
-                        : "ai-message"
-                    }`}
-                  >
-                    {message.content}
-                  </div>
-                )
-              )}
-
-              {sending && (
-                <div className="message ai-message typing">
-                  <span></span>
-                  <span></span>
-                  <span></span>
-                </div>
-              )}
-            </div>
-
-            <form
-              className="chat-input"
-              onSubmit={sendMessage}
-            >
-              <input
-                value={input}
-                onChange={(event) =>
-                  setInput(
-                    event.target.value
-                  )
-                }
-                placeholder="Ask me what you'd like..."
-                disabled={sending}
-              />
-
-              <button
-                type="submit"
-                disabled={
-                  !input.trim() ||
-                  sending
-                }
-                aria-label="Send message"
-              >
-                {sending ? (
-                  <Loader2
-                    className="spin"
-                    size={18}
-                  />
-                ) : (
-                  <Send size={18} />
-                )}
-              </button>
-            </form>
-          </section>
-
-          <section className="cart-card">
-            <div className="card-title">
-              <div>
-                <p className="eyebrow">
-                  YOUR ORDER
-                </p>
-
-                <h3>
-                  <ShoppingCart
-                    size={19}
-                  />
-                  Cart
-                </h3>
-              </div>
-
-              <span>
-                {cartItemCount} items
-              </span>
-            </div>
-
-            {cart.length === 0 ? (
-              <div className="empty-cart">
-                <ShoppingCart size={35} />
-
-                <p>
-                  Your cart is empty
-                </p>
-
-                <span>
-                  Add something delicious
-                  from the menu.
-                </span>
-              </div>
-            ) : (
-              <>
-                <div className="cart-items">
-                  {cart.map((item) => (
-                    <div
-                      className="cart-item"
-                      key={item.id}
-                    >
-                      <div className="cart-item-info">
-                        <strong>
-                          {item.title}
-                        </strong>
-
-                        {item.variation?.name && (
-                          <span>
-                            {item.variation.name}
-                          </span>
-                        )}
-
-                        <span>
-                          ₹{Number(
-                            item.base_price ||
-                              0
-                          ).toFixed(2)}{" "}
-                          ×{" "}
-                          {item.quantity}
-                        </span>
-                      </div>
-
-                      <div className="quantity-controls">
-                        <button
-                          type="button"
-                          disabled={
-                            cartUpdating
-                          }
-                          onClick={() =>
-                            decreaseQuantity(
-                              item
-                            )
-                          }
-                        >
-                          <Minus size={14} />
-                        </button>
-
-                        <span>
-                          {item.quantity}
-                        </span>
-
-                        <button
-                          type="button"
-                          disabled={
-                            cartUpdating
-                          }
-                          onClick={() =>
-                            addToCart(item)
-                          }
-                        >
-                          <Plus size={14} />
-                        </button>
-
-                        <button
-                          type="button"
-                          className="delete-button"
-                          disabled={
-                            cartUpdating
-                          }
-                          onClick={() =>
-                            removeFromCart(
-                              item
-                            )
-                          }
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="cart-total">
-                  <span>
-                    Subtotal
-                  </span>
-
-                  <strong>
-                    ₹{subtotal.toFixed(2)}
-                  </strong>
-                </div>
-
-                <button
-                  className="checkout-button"
-                  onClick={placeOrder}
-                  disabled={
-                    placingOrder ||
-                    cartUpdating
-                  }
-                >
-                  {placingOrder ? (
-                    <>
-                      <Loader2
-                        className="spin"
-                        size={18}
-                      />
-                      Placing order...
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2
-                        size={18}
-                      />
-                      Place Order
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  className="cancel-order"
-                  onClick={clearCart}
-                  disabled={
-                    cartUpdating ||
-                    placingOrder
-                  }
-                >
-                  {cartUpdating ? (
-                    <>
-                      <Loader2
-                        className="spin"
-                        size={16}
-                      />
-                      Updating...
-                    </>
-                  ) : (
-                    "Clear Cart"
-                  )}
-                </button>
-              </>
-            )}
-          </section>
-
-          {order && (
-            <section
-              className={`order-status ${
-                order.status ===
-                "cancelled"
-                  ? "cancelled"
-                  : ""
-              }`}
-            >
-              <div className="order-status-header">
-                {order.status ===
-                "cancelled" ? (
-                  <XCircle size={22} />
-                ) : (
-                  <CheckCircle2
-                    size={22}
-                  />
-                )}
-
-                <div>
-                  <strong>
-                    {order.order_id}
-                  </strong>
-
-                  <span>
-                    {order.status}
-                  </span>
-                </div>
-              </div>
-
-              {order.status ===
-                "confirmed" && (
-                <button
-                  className="cancel-order"
-                  onClick={cancelOrder}
-                  disabled={cancellingOrder}
-                >
-                  {cancellingOrder ? (
-                    <>
-                      <Loader2
-                        className="spin"
-                        size={16}
-                      />
-                      Cancelling...
-                    </>
-                  ) : (
-                    "Cancel Order"
-                  )}
-                </button>
-              )}
-            </section>
-          )}
-        </aside>
-      </main>
-      </div>
-
-      {variationModalItem && (
-        <div
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) closeVariationModal();
-          }}
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 1000,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "20px",
-            background: "rgba(0,0,0,0.72)",
-            backdropFilter: "blur(5px)",
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="variation-modal-title"
-            style={{
-              width: "100%",
-              maxWidth: "430px",
-              maxHeight: "90vh",
-              overflowY: "auto",
-              background: "#151518",
-              border: "1px solid rgba(255,255,255,0.1)",
-              borderRadius: "20px",
-              boxShadow: "0 24px 80px rgba(0,0,0,0.55)",
-              padding: "24px",
-            }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", gap: "16px", marginBottom: "20px" }}>
-              <div>
-                <div style={{ fontSize: "12px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase", color: "#9b55ff", marginBottom: "7px" }}>
-                  Choose an option
-                </div>
-                <h3 id="variation-modal-title" style={{ margin: 0, fontSize: "22px", color: "#fff" }}>
-                  {variationModalItem.title}
-                </h3>
-                <p style={{ margin: "7px 0 0", color: "#92929b", fontSize: "13px" }}>
-                  Select your preferred size or option
-                </p>
-              </div>
-              <button type="button" onClick={closeVariationModal} disabled={cartUpdating} aria-label="Close" style={{ width: "34px", height: "34px", flexShrink: 0, border: "1px solid rgba(255,255,255,0.1)", borderRadius: "50%", background: "#202023", color: "#bdbdc6", fontSize: "22px", cursor: "pointer" }}>×</button>
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-              {getItemVariations(variationModalItem).map((variation) => {
-                const selected = variationModalSelection?.id === variation.id;
-                return (
-                  <button
-                    key={variation.id}
-                    type="button"
-                    onClick={() => setVariationModalSelection(variation)}
-                    disabled={cartUpdating}
-                    style={{
-                      width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", padding: "15px 16px", borderRadius: "14px",
-                      border: selected ? "1px solid #8b3dff" : "1px solid rgba(255,255,255,0.09)",
-                      background: selected ? "rgba(139,61,255,0.14)" : "#1d1d20", color: "#fff", textAlign: "left", cursor: "pointer",
-                    }}
-                  >
-                    <span style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-                      <span style={{ width: "20px", height: "20px", borderRadius: "50%", border: selected ? "6px solid #8b3dff" : "2px solid #77777f", boxSizing: "border-box" }} />
-                      <span style={{ fontSize: "15px", fontWeight: 600 }}>{variation.name}</span>
-                    </span>
-                    <span style={{ fontSize: "15px", fontWeight: 700, whiteSpace: "nowrap" }}>
-                      ₹{Number(variation.price || 0).toFixed(2)}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", marginTop: "22px", paddingTop: "18px", borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-              <div>
-                <span style={{ display: "block", fontSize: "12px", color: "#8d8d97", marginBottom: "4px" }}>Selected</span>
-                <strong style={{ fontSize: "17px", color: "#fff" }}>{variationModalSelection?.name || "Choose an option"}</strong>
-              </div>
-              <button type="button" className="add-button" onClick={confirmVariationAdd} disabled={cartUpdating || !variationModalSelection} style={{ minWidth: "145px", justifyContent: "center" }}>
-                <Plus size={17} />
-                Add to Cart
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </>
-    </>
+    <div className="app" id="top">
+      <GlobalNavigation path={path} navigate={navigate} restaurant={restaurant} cartCount={cartItemCount} user={authenticatedUser} onSignOut={onSignOut} />
+      <main className="page-shell routed-page-shell"><div className="routed-page-content" key={path}>{pageContent}</div></main>
+      <GlobalFooter navigate={navigate} />
+    </div>
   );
 }
 

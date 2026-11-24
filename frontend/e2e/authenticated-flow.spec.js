@@ -93,6 +93,7 @@ async function installMockServer(page) {
         return;
       }
       const order = {
+        success: true,
         order_id: "SYNTHETIC-ORDER-001",
         status: "confirmed",
         subtotal: state.cart.reduce((sum, line) => sum + line.base_price * line.quantity, 0),

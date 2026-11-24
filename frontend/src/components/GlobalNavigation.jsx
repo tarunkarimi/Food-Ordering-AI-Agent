@@ -1,0 +1,133 @@
+import { useEffect, useRef } from "react";
+import {
+  Bot,
+  ClipboardList,
+  Home,
+  LogOut,
+  ShoppingBag,
+  ShoppingCart,
+  Utensils,
+  UserRound,
+} from "lucide-react";
+import AppLink from "./AppLink";
+
+const links = [
+  { to: "/", label: "Home", icon: Home },
+  { to: "/menu", label: "Explore", icon: Utensils },
+  { to: "/assistant", label: "FoodAI", icon: Bot },
+  { to: "/orders", label: "My Orders", icon: ClipboardList },
+  { to: "/profile", label: "Profile", icon: UserRound },
+];
+
+function isActive(path, to) {
+  if (to === "/") return path === "/";
+  if (to === "/orders") return path === "/orders" || path.startsWith("/orders/");
+  if (to === "/menu") return path === "/menu" || path.startsWith("/menu/");
+  return path === to;
+}
+
+export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, onSignOut }) {
+  const userLabel = user?.email || user?.phone || "My account";
+  const accountMenuRef = useRef(null);
+
+  useEffect(() => {
+    const closeOnOutsidePointer = (event) => {
+      const menu = accountMenuRef.current;
+      if (menu?.open && !menu.contains(event.target)) menu.open = false;
+    };
+    const closeOnEscape = (event) => {
+      if (event.key !== "Escape" || !accountMenuRef.current?.open) return;
+      accountMenuRef.current.open = false;
+      accountMenuRef.current.querySelector("summary")?.focus();
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointer, true);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointer, true);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (accountMenuRef.current) accountMenuRef.current.open = false;
+  }, [path]);
+
+  return (
+    <>
+      <header className="site-header">
+        <AppLink to="/" navigate={navigate} className="site-brand" aria-label="FoodAI home">
+          <span className="site-brand-mark"><Utensils size={19} /></span>
+          <span><strong>FoodAI</strong><small>Good food, made simple</small></span>
+        </AppLink>
+        <nav className="desktop-nav" aria-label="Main navigation">
+          {links.map(({ to, label }) => (
+            <AppLink
+              key={to}
+              to={to}
+              navigate={navigate}
+              className={isActive(path, to) ? "is-active" : ""}
+              aria-current={isActive(path, to) ? "page" : undefined}
+            >
+              {label}
+            </AppLink>
+          ))}
+        </nav>
+        <div className="site-header-actions">
+          <span className="header-restaurant" title={restaurant}>{restaurant}</span>
+          <AppLink
+            to="/cart"
+            navigate={navigate}
+            className={`header-cart${path === "/cart" ? " is-active" : ""}`}
+            aria-label={`Cart, ${cartCount} items`}
+            aria-current={path === "/cart" ? "page" : undefined}
+          >
+            <ShoppingCart size={17} /><span>Cart</span><b key={cartCount} className="cart-count-badge">{cartCount}</b>
+          </AppLink>
+          <details className="account-menu" ref={accountMenuRef}>
+            <summary aria-label="Account menu"><UserRound size={17} /><span>{userLabel}</span></summary>
+            <div className="account-menu-popover">
+              <small>Signed in as</small>
+              <strong>Account options</strong>
+              <AppLink to="/profile" navigate={navigate}>Profile and preferences</AppLink>
+              <button type="button" onClick={() => { accountMenuRef.current.open = false; onSignOut(); }}><LogOut size={14} /> Sign out</button>
+            </div>
+          </details>
+        </div>
+      </header>
+      <nav className="mobile-nav" aria-label="Mobile navigation">
+        {[
+          ...links.slice(0, 3),
+          { to: "/cart", label: "Cart", icon: ShoppingBag },
+          { to: "/profile", label: "Profile", icon: UserRound },
+        ].map(({ to, label, icon: Icon }) => (
+          <AppLink
+            key={to}
+            to={to}
+            navigate={navigate}
+            className={isActive(path, to) ? "is-active" : ""}
+            aria-current={isActive(path, to) ? "page" : undefined}
+            aria-label={label === "Cart" ? `Cart, ${cartCount} items` : label}
+          >
+            <span className="mobile-nav-icon"><Icon size={18} />{label === "Cart" && cartCount > 0 && <i key={cartCount} className="cart-count-badge">{cartCount}</i>}</span>
+            <small>{label}</small>
+          </AppLink>
+        ))}
+      </nav>
+    </>
+  );
+}
+
+export function GlobalFooter({ navigate }) {
+  return (
+    <footer className="site-footer">
+      <AppLink to="/" navigate={navigate} className="footer-brand">FoodAI</AppLink>
+      <p>Thoughtful picks, at your pace.</p>
+      <nav aria-label="Footer navigation">
+        <AppLink to="/menu" navigate={navigate}>Explore menu</AppLink>
+        <AppLink to="/assistant" navigate={navigate}>Ask FoodAI</AppLink>
+        <AppLink to="/orders" navigate={navigate}>My orders</AppLink>
+      </nav>
+      <small>Menu and availability are provided by the restaurant.</small>
+    </footer>
+  );
+}

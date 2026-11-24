@@ -166,44 +166,29 @@ function OrderingIntelligencePanel({ restaurantName, subdomain }) {
 
   return (
     <section
-      className="cart-card"
-      style={{
-        marginBottom: "16px",
-        overflow: "hidden",
-      }}
+      className="cart-card ordering-intelligence"
     >
-      <div
-        className="card-title"
-        style={{
-          cursor: "pointer",
-          alignItems: "center",
-        }}
-        onClick={handleToggle}
-      >
-        <div>
+      <div className="card-title intelligence-header">
+        <button
+          type="button"
+          className="intelligence-toggle"
+          onClick={handleToggle}
+          aria-expanded={open}
+        >
+          <span>
           <p className="eyebrow">
             AI INSIGHTS
           </p>
 
-          <h3
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-            }}
-          >
+          <h3 className="intelligence-title">
             <Brain size={19} />
             Ordering Intelligence
           </h3>
-        </div>
+          </span>
+          {open ? <ChevronUp size={17} /> : <ChevronDown size={17} />}
+        </button>
 
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-          }}
-        >
+        <div className="intelligence-actions">
           {intelligence?.orders_analyzed !== undefined && (
             <span>
               {intelligence.orders_analyzed} orders
@@ -214,21 +199,11 @@ function OrderingIntelligencePanel({ restaurantName, subdomain }) {
             <button
               type="button"
               aria-label="Refresh ordering intelligence"
-              onClick={(event) => {
-                event.stopPropagation();
+              onClick={() => {
                 void loadIntelligence();
               }}
               disabled={loading}
-              style={{
-                border: "0",
-                background: "transparent",
-                color: "#a8a8b2",
-                cursor: loading
-                  ? "default"
-                  : "pointer",
-                display: "flex",
-                padding: "4px",
-              }}
+              className="intelligence-refresh"
             >
               {loading ? (
                 <Loader2
@@ -239,12 +214,6 @@ function OrderingIntelligencePanel({ restaurantName, subdomain }) {
                 <RefreshCw size={16} />
               )}
             </button>
-          )}
-
-          {open ? (
-            <ChevronUp size={17} />
-          ) : (
-            <ChevronDown size={17} />
           )}
         </div>
       </div>

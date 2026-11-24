@@ -1,8 +1,10 @@
 import {
+  cloneElement,
   useEffect,
   useMemo,
   useState,
 } from "react";
+import { Eye, EyeOff, Utensils } from "lucide-react";
 
 import {
   apiRequest,
@@ -20,6 +22,7 @@ const MODES = {
   SIGNUP: "signup",
   VERIFY_SIGNUP: "verify-signup",
   LOGIN_OTP: "login-otp",
+  FORGOT_PASSWORD: "forgot-password",
 };
 
 function getIdentityField(mode, identity) {
@@ -55,6 +58,19 @@ function getErrorMessage(data, fallback) {
   return fallback;
 }
 
+async function readResponseData(response) {
+  const text = await response.text();
+
+  if (!text || response.status >= 500) {
+    return {};
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
 function AuthForm({
   mode,
   identity,
@@ -62,12 +78,14 @@ function AuthForm({
   onLogin,
   onSignup,
   onRequestLoginOtp,
+  onForgotPassword,
   loading,
   error,
 }) {
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
 
   const identityField = useMemo(
     () => getIdentityField(mode, identity),
@@ -179,11 +197,12 @@ function AuthForm({
         />
       </label>
 
-      <label>
-        <span>Password</span>
-
-        <input
-          type="password"
+      <div className="auth-field">
+        <label htmlFor="auth-password">Password</label>
+        <div className="password-input-wrap">
+          <input
+          id="auth-password"
+          type={showPassword ? "text" : "password"}
           value={password}
           onChange={(event) =>
             setPassword(event.target.value)
@@ -197,8 +216,18 @@ function AuthForm({
           minLength={8}
           disabled={loading}
           required
-        />
-      </label>
+          />
+          <button
+            type="button"
+            className="password-visibility"
+            onClick={() => setShowPassword((visible) => !visible)}
+            aria-label={showPassword ? "Hide password" : "Show password"}
+            aria-pressed={showPassword}
+          >
+            {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </div>
+      </div>
 
       {error && (
         <div className="auth-error">
@@ -227,6 +256,17 @@ function AuthForm({
       {isLogin && (
         <button
           type="button"
+          className="auth-link-button"
+          onClick={onForgotPassword}
+          disabled={loading}
+        >
+          Forgot password?
+        </button>
+      )}
+
+      {isLogin && (
+        <button
+          type="button"
           className="auth-secondary-button"
           disabled={loading}
           onClick={() => {
@@ -251,6 +291,300 @@ function AuthForm({
         </button>
       )}
     </form>
+  );
+}
+
+function ForgotPasswordForm({ identity, setIdentity, onRequest, onVerify, onComplete, onBack, loading, error }) {
+  const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
+  const [code, setCode] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [sent, setSent] = useState(false);
+  const [verified, setVerified] = useState(false);
+
+  const value =
+    identity === "email"
+      ? email.trim()
+      : phone.trim();
+
+  async function requestCode() {
+    if (!value) {
+      return;
+    }
+
+    const ok = await onRequest({
+      email:
+        identity === "email"
+          ? value
+          : undefined,
+      phone:
+        identity === "phone"
+          ? value
+          : undefined,
+    });
+
+    if (ok) {
+      setCode("");
+      setPassword("");
+      setConfirmPassword("");
+      setVerified(false);
+      setSent(true);
+    }
+  }
+
+  async function verifyCode() {
+    if (!/^\d{6}$/.test(code)) {
+      return;
+    }
+
+    const ok = await onVerify(code);
+
+    if (ok) {
+      setVerified(true);
+    }
+  }
+
+  async function submitPassword() {
+    if (
+      password.length < 12 ||
+      password !== confirmPassword
+    ) {
+      return;
+    }
+
+    await onComplete({
+      code,
+      new_password: password,
+    });
+  }
+
+  return (
+    <div className="auth-form">
+      <div className="auth-heading">
+        <h2>
+          {!sent
+            ? "Forgot your password?"
+            : !verified
+            ? "Verify your OTP"
+            : "Create a new password"}
+        </h2>
+
+        <p>
+          {!sent
+            ? "Choose where you want to receive your one-time code."
+            : !verified
+            ? "Enter the 6-digit code sent to your email or phone."
+            : "Your OTP has been verified. Choose a new password."}
+        </p>
+      </div>
+
+      {!sent ? (
+        <>
+          <div className="identity-switch">
+            <button
+              type="button"
+              className={
+                identity === "email"
+                  ? "active"
+                  : ""
+              }
+              onClick={() =>
+                setIdentity("email")
+              }
+              disabled={loading}
+            >
+              Email
+            </button>
+
+            <button
+              type="button"
+              className={
+                identity === "phone"
+                  ? "active"
+                  : ""
+              }
+              onClick={() =>
+                setIdentity("phone")
+              }
+              disabled={loading}
+            >
+              Phone
+            </button>
+          </div>
+
+          <label>
+            <span>
+              {identity === "email"
+                ? "Email address"
+                : "Phone number"}
+            </span>
+
+            <input
+              type={
+                identity === "email"
+                  ? "email"
+                  : "tel"
+              }
+              value={value}
+              onChange={(event) =>
+                identity === "email"
+                  ? setEmail(event.target.value)
+                  : setPhone(event.target.value)
+              }
+              placeholder={
+                identity === "email"
+                  ? "you@example.com"
+                  : "+91 9876543210"
+              }
+              disabled={loading}
+              autoComplete={
+                identity === "email"
+                  ? "email"
+                  : "tel"
+              }
+            />
+          </label>
+
+          {error && (
+            <div className="auth-error">
+              {error}
+            </div>
+          )}
+
+          <button
+            className="auth-primary-button"
+            type="button"
+            onClick={requestCode}
+            disabled={loading || !value}
+          >
+            {loading
+              ? "Sending..."
+              : "Send OTP"}
+          </button>
+        </>
+      ) : !verified ? (
+        <>
+          <label>
+            <span>6-digit OTP</span>
+
+            <input
+              inputMode="numeric"
+              maxLength={6}
+              value={code}
+              onChange={(event) =>
+                setCode(
+                  event.target.value.replace(
+                    /\D/g,
+                    ""
+                  )
+                )
+              }
+              placeholder="123456"
+              disabled={loading}
+              autoComplete="one-time-code"
+            />
+          </label>
+
+          {error && (
+            <div className="auth-error">
+              {error}
+            </div>
+          )}
+
+          <button
+            className="auth-primary-button"
+            type="button"
+            onClick={verifyCode}
+            disabled={
+              loading ||
+              code.length !== 6
+            }
+          >
+            {loading
+              ? "Verifying..."
+              : "Verify OTP"}
+          </button>
+
+          <button
+            type="button"
+            className="auth-secondary-button"
+            onClick={requestCode}
+            disabled={loading}
+          >
+            Resend OTP
+          </button>
+        </>
+      ) : (
+        <>
+          <label>
+            <span>New password</span>
+
+            <input
+              type="password"
+              value={password}
+              onChange={(event) =>
+                setPassword(
+                  event.target.value
+                )
+              }
+              placeholder="Minimum 12 characters"
+              disabled={loading}
+              autoComplete="new-password"
+            />
+          </label>
+
+          <label>
+            <span>
+              Confirm new password
+            </span>
+
+            <input
+              type="password"
+              value={confirmPassword}
+              onChange={(event) =>
+                setConfirmPassword(
+                  event.target.value
+                )
+              }
+              placeholder="Re-enter your password"
+              disabled={loading}
+              autoComplete="new-password"
+            />
+          </label>
+
+          {error && (
+            <div className="auth-error">
+              {error}
+            </div>
+          )}
+
+          <button
+            className="auth-primary-button"
+            type="button"
+            onClick={submitPassword}
+            disabled={
+              loading ||
+              password.length < 12 ||
+              password !== confirmPassword
+            }
+          >
+            {loading
+              ? "Resetting..."
+              : "Reset Password"}
+          </button>
+        </>
+      )}
+
+      <button
+        type="button"
+        className="auth-link-button"
+        onClick={onBack}
+        disabled={loading}
+      >
+        Back to Sign In
+      </button>
+    </div>
   );
 }
 
@@ -286,6 +620,8 @@ export default function AuthGate({
   const [loginOtpCode, setLoginOtpCode] =
     useState("");
 
+  const [forgotIdentity, setForgotIdentity] = useState(null);
+
   const [checkingSession, setCheckingSession] =
     useState(Boolean(getAccessToken()));
 
@@ -300,6 +636,7 @@ export default function AuthGate({
       setVerificationCode("");
       setLoginOtpIdentity(null);
       setLoginOtpCode("");
+      setForgotIdentity(null);
     }
 
     window.addEventListener(
@@ -382,7 +719,7 @@ export default function AuthGate({
         }
       );
 
-      const data = await response.json();
+      const data = await readResponseData(response);
 
       if (!response.ok) {
         throw new Error(
@@ -396,31 +733,6 @@ export default function AuthGate({
       const channel = payload.email
         ? "email"
         : "phone";
-
-      const verificationResponse =
-        await apiRequest(
-          "/api/auth/verification/request",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              user_id: data.id,
-              channel,
-              purpose: "signup",
-            }),
-          }
-        );
-
-      const verificationData =
-        await verificationResponse.json();
-
-      if (!verificationResponse.ok) {
-        throw new Error(
-          getErrorMessage(
-            verificationData,
-            "Account created, but verification could not be started."
-          )
-        );
-      }
 
       setVerificationUser({
         ...data,
@@ -470,7 +782,7 @@ export default function AuthGate({
         }
       );
 
-      const data = await response.json();
+      const data = await readResponseData(response);
 
       if (!response.ok) {
         throw new Error(
@@ -519,7 +831,7 @@ export default function AuthGate({
         }
       );
 
-      const data = await response.json();
+      const data = await readResponseData(response);
 
       if (!response.ok) {
         throw new Error(
@@ -556,7 +868,7 @@ export default function AuthGate({
         }
       );
 
-      const data = await response.json();
+      const data = await readResponseData(response);
 
       if (!response.ok) {
         throw new Error(
@@ -604,7 +916,7 @@ export default function AuthGate({
         }
       );
 
-      const data = await response.json();
+      const data = await readResponseData(response);
 
       if (!response.ok) {
         throw new Error(
@@ -656,7 +968,7 @@ export default function AuthGate({
         }
       );
 
-      const data = await response.json();
+      const data = await readResponseData(response);
 
       if (!response.ok) {
         throw new Error(
@@ -677,6 +989,94 @@ export default function AuthGate({
         requestError?.message ||
           "OTP verification failed."
       );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function requestPasswordReset(payload) {
+    setError("");
+    setLoading(true);
+    try {
+      const response = await apiRequest("/api/auth/password-reset/request", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      const data = await readResponseData(response);
+      if (!response.ok) throw new Error(getErrorMessage(data, "Unable to request password reset."));
+      setForgotIdentity(payload);
+      setError("");
+      return true;
+    } catch (requestError) {
+      setError(requestError?.message || "Unable to request password reset.");
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function verifyPasswordReset(code) {
+    if (!forgotIdentity) {
+      setError("Password reset session is no longer available.");
+      return false;
+    }
+
+    setError("");
+    setLoading(true);
+
+    try {
+      const response = await apiRequest(
+        "/api/auth/password-reset/verify",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            ...forgotIdentity,
+            code,
+          }),
+        }
+      );
+
+      const data = await readResponseData(response);
+
+      if (!response.ok) {
+        throw new Error(
+          getErrorMessage(
+            data,
+            "OTP verification failed."
+          )
+        );
+      }
+
+      setError("");
+      return true;
+    } catch (requestError) {
+      setError(
+        requestError?.message ||
+          "OTP verification failed."
+      );
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function completePasswordReset(payload) {
+    setError("");
+    setLoading(true);
+    try {
+      const response = await apiRequest("/api/auth/password-reset/complete", {
+        method: "POST",
+        body: JSON.stringify({ ...forgotIdentity, ...payload }),
+      });
+      const data = await readResponseData(response);
+      if (!response.ok) throw new Error(getErrorMessage(data, "Unable to reset password."));
+      setForgotIdentity(null);
+      setMode(MODES.LOGIN);
+      setError(data.message || "Password reset successful. Please sign in.");
+      return true;
+    } catch (requestError) {
+      setError(requestError?.message || "Unable to reset password.");
+      return false;
     } finally {
       setLoading(false);
     }
@@ -707,6 +1107,7 @@ export default function AuthGate({
       setMode(MODES.LOGIN);
       setVerificationUser(null);
       setLoginOtpIdentity(null);
+      setForgotIdentity(null);
       setError("");
       setLoading(false);
     }
@@ -716,7 +1117,7 @@ export default function AuthGate({
     return (
       <div className="auth-loading-screen">
         <div className="auth-loading-card">
-          <div className="auth-logo">???</div>
+          <div className="auth-logo">FA</div>
           <strong>
             Restoring your session...
           </strong>
@@ -731,36 +1132,37 @@ export default function AuthGate({
   if (user) {
     return (
       <div className="authenticated-app">
-        <div className="account-bar">
-          <div className="account-info">
-            <span className="account-status-dot" />
-            <span>
-              {user.email ||
-                user.phone ||
-                "Authenticated user"}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={logout}
-            disabled={loading}
-          >
-            Sign out
-          </button>
-        </div>
-
-        {children}
+        {cloneElement(children, {
+          authenticatedUser: user,
+          onSignOut: logout,
+        })}
       </div>
     );
   }
 
   return (
     <div className="auth-screen">
-      <div className="auth-card">
+      <div className="auth-shell">
+        <section className="auth-story" aria-label="FoodAI introduction">
+          <div className="auth-story-brand">
+            <span className="auth-logo"><Utensils size={20} /></span>
+            <span>FoodAI</span>
+          </div>
+          <div className="auth-story-copy">
+            <p className="auth-story-kicker">A BETTER WAY TO FIND YOUR NEXT MEAL</p>
+            <h2>Good meals<br /><em>start here.</em></h2>
+            <p>Explore the restaurant menu, keep your order close, and get a little help from your food assistant.</p>
+          </div>
+          <div className="auth-story-caption">
+            <span className="auth-caption-dot" />
+            <span>Made for the way you like to eat.</span>
+          </div>
+        </section>
+
+        <div className="auth-card" data-mode={mode}>
         <div className="auth-brand">
           <div className="auth-logo">
-            ???
+            <Utensils size={20} />
           </div>
 
           <div>
@@ -945,6 +1347,21 @@ export default function AuthGate({
               </button>
             </div>
           </>
+        ) : mode === MODES.FORGOT_PASSWORD ? (
+          <ForgotPasswordForm
+            identity={identity}
+            setIdentity={setIdentity}
+            onRequest={requestPasswordReset}
+            onVerify={verifyPasswordReset}
+            onComplete={completePasswordReset}
+            onBack={() => {
+              setForgotIdentity(null);
+              setError("");
+              setMode(MODES.LOGIN);
+            }}
+            loading={loading}
+            error={error}
+          />
         ) : (
           <>
             <div className="auth-heading">
@@ -970,6 +1387,10 @@ export default function AuthGate({
               onRequestLoginOtp={
                 requestLoginOtp
               }
+              onForgotPassword={() => {
+                setError("");
+                setMode(MODES.FORGOT_PASSWORD);
+              }}
               loading={loading}
               error={error}
             />
@@ -1025,6 +1446,7 @@ export default function AuthGate({
               )}
           </>
         )}
+        </div>
       </div>
     </div>
   );

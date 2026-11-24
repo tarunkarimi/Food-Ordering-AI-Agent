@@ -25,7 +25,6 @@ def main() -> None:
         test_database_name=os.environ.get("TEST_DATABASE_NAME"),
         confirmation=os.environ.get("TEST_DATABASE_CONFIRMATION"),
         application_database_url=config.DATABASE_URL,
-        ci_environment=os.environ.get("CI", "").casefold() == "true",
     )
 
     # Import the ORM model only after the explicit target has passed the

@@ -2,14 +2,14 @@
 
 from datetime import datetime, timedelta, timezone
 
+# Temporary testing limits Ã¢â‚¬â€ restore production values before deployment.
+OTP_RESEND_COOLDOWN_SECONDS = 60
+OTP_MAX_REQUESTS_PER_HOUR = 5
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from src.db.models import UserVerificationCode
-
-
-OTP_RESEND_COOLDOWN_SECONDS = 60
-OTP_MAX_REQUESTS_PER_HOUR = 5
 
 
 class OTPRateLimitError(ValueError):

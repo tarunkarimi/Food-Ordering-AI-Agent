@@ -192,13 +192,14 @@ test("authenticated user can add, retain, and remove a menu item", async ({
 
   await expect(page.getByText(TEST_USER.email, { exact: true })).toBeVisible();
   await expect(page.getByText("Smoke Test Restaurant", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Explore", exact: true }).click();
   await expect(page.getByRole("heading", { name: MENU_ITEM.title })).toBeVisible();
-  await expect(page.getByText("Your cart is empty", { exact: true })).toBeVisible();
 
   const menuItem = page.getByRole("article").filter({ hasText: MENU_ITEM.title });
   await menuItem.getByRole("button", { name: "Add" }).click();
+  await page.getByRole("link", { name: /Cart, 1 items/ }).click();
 
-  const cartItem = page.locator(".cart-item").filter({ hasText: MENU_ITEM.title });
+  const cartItem = page.locator(".cart-page-item").filter({ hasText: MENU_ITEM.title });
   await expect(cartItem).toBeVisible();
   await expect(cartItem.getByText("1", { exact: true })).toBeVisible();
   await expect(
@@ -206,7 +207,7 @@ test("authenticated user can add, retain, and remove a menu item", async ({
   ).toBeVisible();
 
   await page.reload();
-  const persistedItem = page.locator(".cart-item").filter({ hasText: MENU_ITEM.title });
+  const persistedItem = page.locator(".cart-page-item").filter({ hasText: MENU_ITEM.title });
   await expect(page.getByText(TEST_USER.email, { exact: true })).toBeVisible();
   await expect(persistedItem).toBeVisible();
   await expect(persistedItem.getByText("1", { exact: true })).toBeVisible();
@@ -224,28 +225,24 @@ test("authenticated user can add, retain, and remove a menu item", async ({
     page.getByRole("complementary").getByText("0 items", { exact: true }),
   ).toBeVisible();
 
+  await page.getByRole("link", { name: "Explore", exact: true }).click();
   const variantMenuItem = page
     .getByRole("article")
     .filter({ hasText: VARIANT_MENU_ITEM.title });
   await variantMenuItem.getByRole("button", { name: "Add" }).click();
-  const variationDialog = page.getByRole("dialog", {
-    name: VARIANT_MENU_ITEM.title,
-  });
-  await expect(variationDialog).toBeVisible();
-  await expect(
-    variationDialog.getByRole("button", { name: /Large/ }),
-  ).toBeVisible();
-  await variationDialog.getByRole("button", { name: "Add to Cart" }).click();
+  await expect(page.getByRole("heading", { name: VARIANT_MENU_ITEM.title })).toBeVisible();
+  await expect(page.getByRole("radio", { name: /Large/ })).toBeVisible();
+  await page.getByRole("button", { name: "Add to cart" }).click();
 
   const variantCartItem = page
-    .locator(".cart-item")
+    .locator(".cart-page-item")
     .filter({ hasText: VARIANT_MENU_ITEM.title });
   await expect(variantCartItem).toBeVisible();
   await expect(variantCartItem.getByText("Large", { exact: true })).toBeVisible();
 
   await page.reload();
   const persistedVariant = page
-    .locator(".cart-item")
+    .locator(".cart-page-item")
     .filter({ hasText: VARIANT_MENU_ITEM.title });
   await expect(persistedVariant).toBeVisible();
   await expect(persistedVariant.getByText("Large", { exact: true })).toBeVisible();

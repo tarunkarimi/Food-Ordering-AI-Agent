@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: food-ordering-test-postgres
+    environment:
+      POSTGRES_DB: food_ordering_ci
+      POSTGRES_USER: food_ordering_test_user
+      POSTGRES_PASSWORD: ${POSTGRES_TEST_PASSWORD:?Start the database with scripts/test-postgres.ps1}
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U food_ordering_test_user -d food_ordering_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    labels:
+      com.food-ordering-ai.purpose: disposable-test-database

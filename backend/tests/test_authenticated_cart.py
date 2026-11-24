@@ -41,13 +41,15 @@ def signup_and_login() -> tuple[int, str]:
     email = unique_email()
     password = "StrongPassword123!"
 
-    signup = client.post(
-        "/api/auth/signup",
-        json={
-            "email": email,
-            "password": password,
-        },
-    )
+    with patch("src.api.routes.auth.deliver_verification_code") as deliver_code:
+        signup = client.post(
+            "/api/auth/signup",
+            json={
+                "email": email,
+                "password": password,
+            },
+        )
+        deliver_code.assert_called_once()
 
     assert signup.status_code == 201
 

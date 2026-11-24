@@ -1,4 +1,4 @@
-const TOKEN_KEY = "food_agent_access_token";
+﻿const TOKEN_KEY = "food_agent_access_token";
 const USER_KEY = "food_agent_user";
 
 export function getAccessToken() {
@@ -93,10 +93,12 @@ export async function apiRequest(
 }
 
 /*
- * Existing App.jsx already uses fetch("/api/...").
- * Install one centralized interceptor so the existing application
- * automatically becomes authenticated without duplicating auth
- * headers throughout the ordering UI.
+ * Centralized authentication interceptor.
+ *
+ * Supports both:
+ *   /api/...
+ * and absolute local AI API URLs such as:
+ *   http://127.0.0.1:8000/api/...
  */
 const originalFetch = window.fetch.bind(window);
 
@@ -107,9 +109,17 @@ if (!window.__foodAgentAuthenticatedFetchInstalled) {
         ? input
         : input?.url || "";
 
+    let parsedUrl;
+
+    try {
+      parsedUrl = new URL(url, window.location.origin);
+    } catch {
+      return originalFetch(input, init);
+    }
+
     const isApiRequest =
-      url.startsWith("/api/") ||
-      url.startsWith("/api?");
+      parsedUrl.pathname.startsWith("/api/") ||
+      parsedUrl.pathname === "/api";
 
     if (!isApiRequest) {
       return originalFetch(input, init);
@@ -140,8 +150,7 @@ if (!window.__foodAgentAuthenticatedFetchInstalled) {
       if (
         response.status === 401 &&
         token &&
-        isApiRequest &&
-        !url.startsWith("/api/auth/")
+        !parsedUrl.pathname.startsWith("/api/auth/")
       ) {
         clearAuth();
         window.dispatchEvent(

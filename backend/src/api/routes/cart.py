@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,6 +47,17 @@ from src.services.order_operations import (
     operation_response,
     update_operation_request,
 )
+from src.services.promotions import (
+    PromotionError,
+    finalize_promotion_redemption,
+    finalize_loyalty_redemption,
+    normalize_coupon_code,
+    release_loyalty_redemption,
+    release_promotion_reservation,
+    reverse_order_points,
+    reserve_loyalty_redemption,
+    reserve_promotion,
+)
 
 import requests
 
@@ -80,6 +92,8 @@ class CartCheckoutRequest(BaseModel):
         description="Explicit customer confirmation to place the order.",
     )
     delivery_address: DeliveryAddress
+    coupon_code: str | None = Field(default=None, max_length=64)
+    loyalty_points: int | None = Field(default=None, strict=True, gt=0, le=100000000)
 
 
 def _find_menu_item(items, *, item_id: str, title: str):
@@ -570,6 +584,17 @@ def checkout_authenticated_cart(
         raise HTTPException(status_code=400, detail="A valid checkout idempotency key is required.")
 
     delivery_address = request.delivery_address.model_dump(mode="json")
+    try:
+        coupon_code = (
+            normalize_coupon_code(request.coupon_code)
+            if request.coupon_code and request.coupon_code.strip()
+            else None
+        )
+    except PromotionError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     existing_operation = get_order_operation(
         db, user_id=auth.user.id, idempotency_key=idempotency_key,
     )
@@ -613,6 +638,10 @@ def checkout_authenticated_cart(
     cart_selection = _cart_checkout_selection(cart)
 
     checkout_selection = {"selection": cart_selection, "delivery_address": delivery_address}
+    if coupon_code is not None:
+        checkout_selection["coupon_code"] = coupon_code
+    if request.loyalty_points is not None:
+        checkout_selection["loyalty_points"] = request.loyalty_points
     if existing_operation is not None and cart_selection is not None:
         if existing_operation.request_fingerprint != fingerprint(checkout_selection):
             raise HTTPException(status_code=409, detail="The checkout key belongs to a different cart. Start a new checkout.")
@@ -632,7 +661,17 @@ def checkout_authenticated_cart(
                 idempotency_key=idempotency_key,
                 order_id=None,
                 subdomain=cart.subdomain,
-                payload={"_phase": "intent", "selection": cart_selection, "delivery_address": delivery_address},
+                payload={
+                    "_phase": "intent",
+                    "selection": cart_selection,
+                    "delivery_address": delivery_address,
+                    **({"coupon_code": coupon_code} if coupon_code is not None else {}),
+                    **(
+                        {"loyalty_points": request.loyalty_points}
+                        if request.loyalty_points is not None
+                        else {}
+                    ),
+                },
                 fingerprint_payload=checkout_selection,
             )
         except OperationConflict as exc:
@@ -672,11 +711,85 @@ def checkout_authenticated_cart(
             "items": order_items,
             "delivery_address": delivery_address,
         }
+        if coupon_code is not None:
+            payload["coupon_code"] = coupon_code
+        if request.loyalty_points is not None:
+            payload["loyalty_points"] = request.loyalty_points
         update_operation_request(db, operation, payload=payload)
 
     order_url = f"{config.MENU_BACKEND_URL.rstrip('/')}/orders"
 
     if operation.status != "upstream_confirmed":
+        if payload is not None:
+            authoritative_subtotal = sum(
+                Decimal(str(item["base_price"])) * int(item["quantity"])
+                for item in order_items
+            ).quantize(Decimal("0.01"))
+            coupon_discount = Decimal("0.00")
+            loyalty_discount = Decimal("0.00")
+            requested_points = payload.get("loyalty_points", 0)
+            pricing_adjustment = {}
+            coupon_code = None
+
+            if payload.get("coupon_code"):
+                coupon_code = normalize_coupon_code(payload["coupon_code"])
+                try:
+                    promotion, coupon_discount, _redemption = reserve_promotion(
+                        db,
+                        user_id=auth.user.id,
+                        coupon_code=coupon_code,
+                        restaurant_subdomain=payload["subdomain"],
+                        subtotal=authoritative_subtotal,
+                        idempotency_key=idempotency_key,
+                    )
+                except PromotionError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"code": exc.code, "message": exc.message},
+                    ) from exc
+                pricing_adjustment.update({
+                    "coupon_code": promotion.code,
+                    "discount_amount": f"{coupon_discount:.2f}",
+                })
+            else:
+                payload.pop("coupon_code", None)
+
+            if requested_points:
+                try:
+                    loyalty_reservation = reserve_loyalty_redemption(
+                        db,
+                        user_id=auth.user.id,
+                        points=requested_points,
+                        subtotal=authoritative_subtotal,
+                        coupon_discount=coupon_discount,
+                        idempotency_key=idempotency_key,
+                    )
+                except PromotionError as exc:
+                    if coupon_code is not None:
+                        release_promotion_reservation(
+                            db,
+                            user_id=auth.user.id,
+                            idempotency_key=idempotency_key,
+                        )
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"code": exc.code, "message": exc.message},
+                    ) from exc
+                loyalty_discount = Decimal(
+                    str(loyalty_reservation.discount_amount)
+                )
+                pricing_adjustment.update({
+                    "loyalty_discount_amount": f"{loyalty_discount:.2f}",
+                    "loyalty_points_redeemed": requested_points,
+                })
+            else:
+                payload.pop("loyalty_points", None)
+
+            if pricing_adjustment:
+                payload["pricing_adjustment"] = pricing_adjustment
+            else:
+                payload.pop("pricing_adjustment", None)
+            update_operation_request(db, operation, payload=payload)
         try:
             # The outbox row and normalized payload are committed already;
             # release the refresh transaction before network I/O.
@@ -723,6 +836,24 @@ def checkout_authenticated_cart(
             log_event(logger, "checkout.upstream_retryable_failure", level=logging.WARNING, operation_id=operation.id, error_type="connection")
             raise HTTPException(status_code=503, detail="Ordering service is unavailable. Retry checkout with the same key.") from exc
         except requests.RequestException as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if (
+                isinstance(status_code, int)
+                and 400 <= status_code < 500
+                and payload is not None
+            ):
+                if payload.get("coupon_code"):
+                    release_promotion_reservation(
+                        db,
+                        user_id=auth.user.id,
+                        idempotency_key=idempotency_key,
+                    )
+                if payload.get("loyalty_points"):
+                    release_loyalty_redemption(
+                        db,
+                        user_id=auth.user.id,
+                        idempotency_key=idempotency_key,
+                    )
             mark_operation_retryable(db, operation, error_code="upstream_error")
             log_event(logger, "checkout.upstream_retryable_failure", level=logging.WARNING, operation_id=operation.id, error_type="request")
             raise HTTPException(status_code=502, detail="Ordering service returned an error. Retry checkout with the same key.") from exc
@@ -741,12 +872,70 @@ def checkout_authenticated_cart(
     subtotal = result.get("subtotal")
     if not isinstance(order_id, str) or not order_id or status != "confirmed" or not _valid_price(subtotal):
         raise HTTPException(status_code=502, detail="Ordering service returned an invalid order result.")
+    discount_amount = result.get("discount_amount", 0)
+    loyalty_discount_amount = result.get("loyalty_discount_amount", 0)
+    loyalty_points_redeemed = result.get("loyalty_points_redeemed", 0)
+    final_total = result.get("final_total", subtotal)
+    if (
+        not _valid_price(discount_amount)
+        or not _valid_price(loyalty_discount_amount)
+        or not isinstance(loyalty_points_redeemed, int)
+        or isinstance(loyalty_points_redeemed, bool)
+        or loyalty_points_redeemed < 0
+        or not _valid_price(final_total)
+    ):
+        raise HTTPException(status_code=502, detail="Ordering service returned an invalid price breakdown.")
+    persisted_request = json.loads(operation.request_json)
+    requested_adjustment = persisted_request.get("pricing_adjustment") or {}
+    expected_coupon_code = requested_adjustment.get("coupon_code")
+    expected_coupon_discount = Decimal(
+        str(requested_adjustment.get("discount_amount", "0.00"))
+    )
+    expected_loyalty_discount = Decimal(
+        str(requested_adjustment.get("loyalty_discount_amount", "0.00"))
+    )
+    expected_loyalty_points = requested_adjustment.get(
+        "loyalty_points_redeemed", 0
+    )
+    expected_final_total = (
+        Decimal(str(subtotal))
+        - Decimal(str(discount_amount))
+        - Decimal(str(loyalty_discount_amount))
+    ).quantize(Decimal("0.01"))
+    eligible_subtotal = (
+        Decimal(str(subtotal)) - Decimal(str(discount_amount))
+    ).quantize(Decimal("0.01"))
+    if (
+        Decimal(str(discount_amount)) + Decimal(str(loyalty_discount_amount))
+        > Decimal(str(subtotal))
+        or expected_final_total < 0
+        or result.get("coupon_code") != expected_coupon_code
+        or Decimal(str(discount_amount)) != expected_coupon_discount
+        or Decimal(str(loyalty_discount_amount)) != expected_loyalty_discount
+        or loyalty_points_redeemed != expected_loyalty_points
+        or Decimal(str(final_total)) != expected_final_total
+    ):
+        raise HTTPException(status_code=502, detail="Ordering service returned a mismatched promotion result.")
     total_items = sum(item["quantity"] for item in order_items)
     response_body = {
         "success": True,
         "order_id": order_id,
         "status": status,
         "subtotal": float(subtotal),
+        "discount_amount": float(discount_amount),
+        "loyalty_discount_amount": float(loyalty_discount_amount),
+        "loyalty_points_redeemed": loyalty_points_redeemed,
+        "final_total": float(final_total),
+        "coupon_code": coupon_code,
+        "price_breakdown": {
+            "item_subtotal": f"{Decimal(str(subtotal)):.2f}",
+            "eligible_subtotal": f"{eligible_subtotal:.2f}",
+            "promotion_discount": f"{Decimal(str(discount_amount)):.2f}",
+            "loyalty_discount": f"{Decimal(str(loyalty_discount_amount)):.2f}",
+            "loyalty_points_redeemed": loyalty_points_redeemed,
+            "final_total": f"{Decimal(str(final_total)):.2f}",
+            "currency": "INR",
+        },
         "total_items": total_items,
         "cart": None,
     }
@@ -762,12 +951,36 @@ def checkout_authenticated_cart(
             total_items=total_items,
             items=order_items,
             delivery_address=delivery_address,
+            discount_amount=Decimal(str(discount_amount)),
+            loyalty_discount_amount=Decimal(str(loyalty_discount_amount)),
+            loyalty_points_redeemed=loyalty_points_redeemed,
+            final_total=Decimal(str(final_total)),
+            coupon_code=coupon_code,
         )
+        if coupon_code is not None:
+            finalize_promotion_redemption(
+                db,
+                user_id=auth.user.id,
+                idempotency_key=idempotency_key,
+                order_id=order_id,
+            )
+        if loyalty_points_redeemed > 0:
+            finalize_loyalty_redemption(
+                db,
+                user_id=auth.user.id,
+                idempotency_key=idempotency_key,
+                order_id=order_id,
+            )
         current_cart = get_cart(db, user_id=auth.user.id)
-        if fingerprint({
+        current_checkout_selection = {
             "selection": _cart_checkout_selection(current_cart),
             "delivery_address": delivery_address,
-        }) == operation.request_fingerprint:
+        }
+        if coupon_code is not None:
+            current_checkout_selection["coupon_code"] = coupon_code
+        if request.loyalty_points is not None:
+            current_checkout_selection["loyalty_points"] = request.loyalty_points
+        if fingerprint(current_checkout_selection) == operation.request_fingerprint:
             clear_cart(db, user_id=auth.user.id, commit=False)
             response_body["cart"] = {
                 "id": current_cart.id if current_cart else None,
@@ -973,6 +1186,12 @@ def cancel_authenticated_order(
             user_id=auth.user.id,
             order_id=order["order_id"],
             status="cancelled",
+        )
+        reverse_order_points(
+            db,
+            user_id=auth.user.id,
+            order_id=order["order_id"],
+            lifecycle_status="cancelled",
         )
         cancellation_result = {
         "success": True,

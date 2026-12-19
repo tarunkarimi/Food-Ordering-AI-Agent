@@ -422,7 +422,175 @@ export function DishDetailsPage({ item, selectedVariation, setSelectedVariation,
   );
 }
 
-export function CartPage({ cart, cartCount, menu, subtotal, updating, loading = false, loadError = "", onRetry, onAdd, onDecrease, onRemove, onClear, navigate }) {
+function CouponOffersPanel({ couponCode, couponPreview, couponError, onApply, onRemove }) {
+  const [offers, setOffers] = useState([]);
+  const [code, setCode] = useState(couponCode || "");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [applying, setApplying] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest("/api/offers")
+      .then(async (response) => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !Array.isArray(data?.offers)) {
+          throw new Error(data?.detail?.message || data?.detail || "Available offers could not be loaded.");
+        }
+        if (active) setOffers(data.offers);
+      })
+      .catch((error) => {
+        if (active) setLoadError(error.message || "Available offers could not be loaded.");
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [loadAttempt]);
+
+  async function apply(value = code) {
+    const normalized = String(value || "").trim().toUpperCase();
+    if (!normalized || applying) return;
+    setApplying(true);
+    try {
+      if (await onApply(normalized)) setCode(normalized);
+    } finally {
+      setApplying(false);
+    }
+  }
+
+  return (
+    <section className="coupon-offers-card" aria-labelledby="coupon-offers-title">
+      <p className="eyebrow">OFFERS</p>
+      <h2 id="coupon-offers-title">Coupons for your order</h2>
+      {couponCode ? (
+        <div className="coupon-applied" role="status">
+          <div><strong>{couponCode} applied</strong><span>{couponPreview?.description || "This coupon will be revalidated at checkout."}</span></div>
+          <button type="button" className="text-action" onClick={onRemove} disabled={applying}>Remove</button>
+        </div>
+      ) : (
+        <form className="coupon-entry" onSubmit={(event) => { event.preventDefault(); void apply(); }}>
+          <label htmlFor="coupon-code">Coupon code</label>
+          <div><input id="coupon-code" value={code} maxLength={64} autoComplete="off" onChange={(event) => setCode(event.target.value)} placeholder="Enter code" /><button className="secondary-action" type="submit" disabled={!code.trim() || applying}>{applying ? "Checking…" : "Apply"}</button></div>
+        </form>
+      )}
+      {couponError && <p className="coupon-feedback is-error" role="alert">{couponError}</p>}
+      {loading ? <p className="coupon-load-state" role="status"><Loader2 className="spin" size={16} />Loading available offers…</p> : loadError ? (
+        <div className="coupon-load-state is-error" role="alert">{loadError}<button type="button" className="text-action" onClick={() => { setLoadError(""); setLoading(true); setLoadAttempt((attempt) => attempt + 1); }}>Try again</button></div>
+      ) : offers.length ? (
+        <ul className="coupon-offer-list">{offers.map((offer) => <li key={offer.code}><div><strong>{offer.code}</strong><span>{offer.description}</span><small>{offer.minimum_order_value && Number(offer.minimum_order_value) > 0 ? `Minimum order ₹${Number(offer.minimum_order_value).toFixed(2)}` : "No minimum order"}{offer.maximum_discount ? ` · Maximum discount ₹${Number(offer.maximum_discount).toFixed(2)}` : ""}{offer.expires_at ? ` · Expires ${new Date(offer.expires_at).toLocaleDateString()}` : ""}</small></div><button type="button" className="text-action" onClick={() => { setCode(offer.code); void apply(offer.code); }} disabled={applying || couponCode === offer.code}>{couponCode === offer.code ? "Applied" : "Apply"}</button></li>)}</ul>
+      ) : <p className="coupon-load-state">No coupons are available for this restaurant right now.</p>}
+    </section>
+  );
+}
+
+export function LoyaltyPanel({
+  redemptionPoints = 0,
+  redemptionError = "",
+  onApplyRedemption,
+  onRemoveRedemption,
+  allowRedemption = false,
+}) {
+  const [account, setAccount] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [pointsInputState, setPointsInputState] = useState(() => ({
+    selection: redemptionPoints,
+    value: String(redemptionPoints || ""),
+  }));
+  const pointsInput = pointsInputState.selection === redemptionPoints
+    ? pointsInputState.value
+    : String(redemptionPoints || "");
+  const [applyingPoints, setApplyingPoints] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest("/api/offers/loyalty")
+      .then(async (response) => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data || !Number.isInteger(data.available_points)) {
+          throw new Error(data?.detail || "Your rewards account could not be loaded.");
+        }
+        if (active) setAccount(data);
+      })
+      .catch((loadError) => {
+        if (active) setError(loadError.message || "Your rewards account could not be loaded.");
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [loadAttempt]);
+
+  async function submitRedemption(event) {
+    event.preventDefault();
+    if (!onApplyRedemption || applyingPoints) return;
+    const points = Number(pointsInput);
+    if (!Number.isSafeInteger(points) || points <= 0) return;
+    setApplyingPoints(true);
+    try {
+      await onApplyRedemption(points);
+    } finally {
+      setApplyingPoints(false);
+    }
+  }
+
+  function removeRedemption() {
+    setPointsInputState({ selection: redemptionPoints, value: "" });
+    onRemoveRedemption?.();
+  }
+
+  return (
+    <section className="loyalty-card" aria-labelledby="loyalty-card-title">
+      <p className="eyebrow">REWARDS</p>
+      <h2 id="loyalty-card-title">Your loyalty points</h2>
+      {loading ? <p className="loyalty-load-state" role="status"><Loader2 className="spin" size={16} />Loading rewards…</p> : error ? (
+        <div className="loyalty-load-state is-error" role="alert">{error}<button type="button" className="text-action" onClick={() => { setError(""); setLoading(true); setLoadAttempt((attempt) => attempt + 1); }}>Try again</button></div>
+      ) : (
+        <>
+          <div className="loyalty-balance"><strong>{account.available_points}</strong><span>available points</span></div>
+          {!account.enabled && <p className="loyalty-note">Rewards are not active yet. Points will appear here after the loyalty program is configured and an eligible order is completed.</p>}
+          {allowRedemption && account.enabled && !account.redemption_configured && <p className="loyalty-note">Point redemption is not currently configured.</p>}
+          {allowRedemption && account.enabled && account.redemption_configured && (
+            <form className="loyalty-redemption-form" onSubmit={submitRedemption}>
+              <label htmlFor="loyalty-points-to-redeem">Points to redeem</label>
+              <div>
+                <input
+                  id="loyalty-points-to-redeem"
+                  type="number"
+                  min={account.minimum_redemption_points}
+                  max={Math.min(account.max_redemption_points_per_order, account.available_points)}
+                  step="1"
+                  value={pointsInput}
+                  onChange={(event) => setPointsInputState({
+                    selection: redemptionPoints,
+                    value: event.target.value,
+                  })}
+                  disabled={applyingPoints || account.available_points < account.minimum_redemption_points}
+                />
+                <button
+                  type="submit"
+                  className="secondary-action"
+                  disabled={applyingPoints || !pointsInput || account.available_points < account.minimum_redemption_points}
+                >
+                  {applyingPoints ? "Checking…" : "Preview points"}
+                </button>
+              </div>
+              {redemptionPoints > 0 && (
+                <p className="loyalty-note" role="status">
+                  {redemptionPoints} points selected for this checkout.
+                  <button type="button" className="text-action" onClick={removeRedemption} disabled={applyingPoints}>Remove</button>
+                </p>
+              )}
+              {redemptionError && <p className="coupon-feedback is-error" role="alert">{redemptionError}</p>}
+            </form>
+          )}
+          {account.transactions?.length > 0 && <ul className="loyalty-activity">{account.transactions.slice(0, 5).map((transaction) => <li key={transaction.id}><span>{transaction.description}</span><strong>{transaction.points > 0 ? "+" : ""}{transaction.points}</strong></li>)}</ul>}
+        </>
+      )}
+    </section>
+  );
+}
+
+export function CartPage({ cart, cartCount, menu, subtotal, updating, loading = false, loadError = "", onRetry, onAdd, onDecrease, onRemove, onClear, navigate, couponCode, couponPreview, couponError, onApplyCoupon, onRemoveCoupon }) {
   const [removingItemIds, setRemovingItemIds] = useState(() => new Set());
   async function removeLine(item) {
     setRemovingItemIds((current) => new Set(current).add(item.id));
@@ -439,15 +607,71 @@ export function CartPage({ cart, cartCount, menu, subtotal, updating, loading = 
 
   if (!cart.length) return <section className="cart-page"><PageHeading kicker="YOUR ORDER" title="Your cart" />{loadError && <div className="page-error" role="alert">{loadError}<button type="button" onClick={onRetry}>Refresh cart</button></div>}{loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading your saved cart…</div> : <><aside className="cart-empty-summary" role="complementary" aria-label="Cart summary"><span className="cart-count">{cartCount} items</span></aside><EmptyState title="Your cart is empty" action={() => navigate("/menu")}>Choose a dish from the menu to get started.</EmptyState></>}</section>;
   return (
-    <section className="cart-page"><PageHeading kicker="YOUR ORDER" title="Your cart">Review your dishes before checkout.</PageHeading>{loadError && <div className="page-error" role="alert">{loadError}<button type="button" onClick={onRetry}>Refresh cart</button></div>}{updating && <div className="cart-updating-message" role="status"><Loader2 className="spin" size={16} /> Saving your cart…</div>}<div className="cart-page-layout"><div className="cart-page-items">{cart.map((item) => { const menuItem = menu.find((entry) => String(entry.id) === String(item.item_id)) || item; const removing = removingItemIds.has(item.id); const atLimit = Number(item.quantity) >= 99; return <article className={`cart-page-item cart-item${removing ? " is-removing" : ""}`} aria-busy={removing || undefined} inert={removing} key={item.id}><FoodImage item={menuItem} variant="cart" /><div className="cart-page-item-info"><h2>{item.title}</h2>{item.variation?.name && item.variation.name !== "no_variant" && <span>{item.variation.name}</span>}<strong>{formatCurrency(item.base_price)} each</strong></div><div className="quantity-controls"><button type="button" disabled={updating} onClick={() => item.quantity <= 1 ? removeLine(item) : onDecrease(item)} aria-label={`Decrease quantity of ${item.title}`}><Minus size={13} /></button><span className="cart-quantity-value" aria-live="polite" key={item.quantity}>{item.quantity}</span><button type="button" disabled={updating || atLimit} onClick={() => onAdd(item, 1)} aria-label={atLimit ? `Maximum quantity 99 for ${item.title}` : `Increase quantity of ${item.title}`}><Plus size={13} /></button><button type="button" className="delete-button" disabled={updating} onClick={() => void removeLine(item)} aria-label={`Remove ${item.title}`}><Trash2 size={14} /></button></div></article>; })}<button type="button" className="text-action cart-clear-link" onClick={onClear} disabled={updating}>Clear cart</button></div><aside className="cart-page-summary" role="complementary" aria-label="Cart summary"><div className="cart-page-count"><span>Items</span><strong key={cartCount}>{cartCount} items</strong></div><CartSummary subtotal={subtotal} navigate={navigate} /></aside></div></section>
+    <section className="cart-page"><PageHeading kicker="YOUR ORDER" title="Your cart">Review your dishes before checkout.</PageHeading>{loadError && <div className="page-error" role="alert">{loadError}<button type="button" onClick={onRetry}>Refresh cart</button></div>}{updating && <div className="cart-updating-message" role="status"><Loader2 className="spin" size={16} /> Saving your cart…</div>}<div className="cart-page-layout"><div className="cart-page-items">{cart.map((item) => { const menuItem = menu.find((entry) => String(entry.id) === String(item.item_id)) || item; const removing = removingItemIds.has(item.id); const atLimit = Number(item.quantity) >= 99; return <article className={`cart-page-item cart-item${removing ? " is-removing" : ""}`} aria-busy={removing || undefined} inert={removing} key={item.id}><FoodImage item={menuItem} variant="cart" /><div className="cart-page-item-info"><h2>{item.title}</h2>{item.variation?.name && item.variation.name !== "no_variant" && <span>{item.variation.name}</span>}<strong>{formatCurrency(item.base_price)} each</strong></div><div className="quantity-controls"><button type="button" disabled={updating} onClick={() => item.quantity <= 1 ? removeLine(item) : onDecrease(item)} aria-label={`Decrease quantity of ${item.title}`}><Minus size={13} /></button><span className="cart-quantity-value" aria-live="polite" key={item.quantity}>{item.quantity}</span><button type="button" disabled={updating || atLimit} onClick={() => onAdd(item, 1)} aria-label={atLimit ? `Maximum quantity 99 for ${item.title}` : `Increase quantity of ${item.title}`}><Plus size={13} /></button><button type="button" className="delete-button" disabled={updating} onClick={() => void removeLine(item)} aria-label={`Remove ${item.title}`}><Trash2 size={14} /></button></div></article>; })}<button type="button" className="text-action cart-clear-link" onClick={onClear} disabled={updating}>Clear cart</button><CouponOffersPanel couponCode={couponCode} couponPreview={couponPreview} couponError={couponError} onApply={onApplyCoupon} onRemove={onRemoveCoupon} /></div><aside className="cart-page-summary" role="complementary" aria-label="Cart summary"><div className="cart-page-count"><span>Items</span><strong key={cartCount}>{cartCount} items</strong></div><CartSummary subtotal={subtotal} navigate={navigate} priceBreakdown={couponPreview?.price_breakdown} /></aside></div></section>
   );
 }
 
-export function CartSummary({ subtotal, navigate, checkout = false, onCheckout, loading = false }) {
-  return <aside className="cart-summary-card"><p className="eyebrow">ORDER SUMMARY</p><div className="cart-total"><span>Item subtotal</span><strong className="cart-subtotal-value" key={subtotal}>{formatCurrency(subtotal)}</strong></div><p className="cart-summary-note">This is the menu item subtotal. Any applicable charges and final total are confirmed by the restaurant.</p>{checkout ? <button className="checkout-button" type="button" onClick={onCheckout} disabled={loading}>{loading ? <><Loader2 className="spin" size={16} /> Placing order...</> : <>Place order <ArrowRight size={15} /></>}</button> : <button className="checkout-button" type="button" onClick={() => navigate("/checkout")}>Continue to checkout <ArrowRight size={15} /></button>}<button className="secondary-action cart-continue" type="button" onClick={() => navigate("/menu")}>Continue shopping</button></aside>;
+export function CartSummary({ subtotal, navigate, checkout = false, onCheckout, loading = false, priceBreakdown }) {
+  const previewMatchesCart = priceBreakdown && Math.abs(Number(priceBreakdown.item_subtotal) - Number(subtotal)) < 0.005;
+  const hasDiscount = previewMatchesCart && (
+    Number(priceBreakdown.promotion_discount) > 0 ||
+    Number(priceBreakdown.loyalty_discount) > 0
+  );
+  return (
+    <aside className="cart-summary-card">
+      <p className="eyebrow">ORDER SUMMARY</p>
+      <div className="cart-total">
+        <span>Item subtotal</span>
+        <strong className="cart-subtotal-value" key={subtotal}>{formatCurrency(subtotal)}</strong>
+      </div>
+      {hasDiscount && (
+        <>
+          <div className="cart-total">
+            <span>Coupon-eligible subtotal</span>
+            <strong>{formatCurrency(priceBreakdown.eligible_subtotal)}</strong>
+          </div>
+          {Number(priceBreakdown.promotion_discount) > 0 && (
+            <div className="cart-total">
+              <span>Coupon discount</span>
+              <strong>−{formatCurrency(priceBreakdown.promotion_discount)}</strong>
+            </div>
+          )}
+          {Number(priceBreakdown.loyalty_discount) > 0 && (
+            <div className="cart-total">
+              <span>Loyalty discount</span>
+              <strong>−{formatCurrency(priceBreakdown.loyalty_discount)}</strong>
+            </div>
+          )}
+          <div className="cart-total">
+            <span>Estimated total</span>
+            <strong>{formatCurrency(priceBreakdown.final_total)}</strong>
+          </div>
+        </>
+      )}
+      {priceBreakdown && !previewMatchesCart && (
+        <p className="cart-summary-note">Your cart changed. Discounts will be revalidated at checkout.</p>
+      )}
+      <p className="cart-summary-note">
+        Delivery charges are not currently priced in checkout. Any coupon or points redemption is
+        validated again using current menu prices before the order is placed.
+      </p>
+      {checkout ? (
+        <button className="checkout-button" type="button" onClick={onCheckout} disabled={loading}>
+          {loading ? <><Loader2 className="spin" size={16} /> Placing order...</> : <>Place order <ArrowRight size={15} /></>}
+        </button>
+      ) : (
+        <button className="checkout-button" type="button" onClick={() => navigate("/checkout")}>
+          Continue to checkout <ArrowRight size={15} />
+        </button>
+      )}
+      <button className="secondary-action cart-continue" type="button" onClick={() => navigate("/menu")}>
+        Continue shopping
+      </button>
+    </aside>
+  );
 }
 
-export function CheckoutPage({ cart, subtotal, placing, cartUpdating = false, cartLoading = false, error, onPlaceOrder, navigate, storageKey = "food_agent_delivery_address" }) {
+export function CheckoutPage({ cart, subtotal, placing, cartUpdating = false, cartLoading = false, error, onPlaceOrder, navigate, storageKey = "food_agent_delivery_address", couponCode, couponPreview, couponError, onApplyCoupon, onRemoveCoupon, loyaltyPoints, loyaltyError, onApplyLoyaltyPoints, onRemoveLoyaltyPoints }) {
   const emptyAddress = { recipient_name: "", phone: "", house_building: "", street_locality: "", landmark: "", city: "", state: "", postal_code: "", delivery_instructions: "" };
   const [address, setAddress] = useState(() => {
     try { return { ...emptyAddress, ...JSON.parse(sessionStorage.getItem(storageKey) || "{}") }; }
@@ -486,7 +710,7 @@ export function CheckoutPage({ cart, subtotal, placing, cartUpdating = false, ca
     normalized.postal_code = address.postal_code.trim();
     onPlaceOrder(normalized);
   }
-  return <section className="checkout-page"><PageHeading kicker="CHECKOUT" title="Review your order">Add delivery details, then review before placing your order.</PageHeading>{error && <div className="page-error" role="alert">{error}</div>}{cart.length ? <div className="checkout-layout"><div className="checkout-review"><div className="checkout-info-card"><CreditCard size={18} /><div><strong>No online payment is collected here</strong><p>Payment and any additional charges are handled according to the restaurant’s checkout process.</p></div></div><h2>Delivery details</h2><form className="delivery-address-form" onSubmit={(event) => { event.preventDefault(); submitOrder(); }}>{fields.map(([field, label, type, required]) => <label className={fieldErrors[field] ? "has-error" : ""} key={field} htmlFor={`delivery-${field}`}>{label}{required && <span aria-hidden="true"> *</span>}<input id={`delivery-${field}`} name={field} type={type} value={address[field]} maxLength={({ recipient_name: 100, phone: 20, house_building: 100, street_locality: 200, landmark: 150, city: 100, state: 100, postal_code: 6 })[field]} autoComplete={({ recipient_name: "name", phone: "tel", house_building: "address-line1", street_locality: "address-line2", city: "address-level2", state: "address-level1", postal_code: "postal-code" })[field]} onChange={(event) => updateAddress(field, event.target.value)} aria-invalid={Boolean(fieldErrors[field])} aria-describedby={fieldErrors[field] ? `delivery-${field}-error` : undefined} />{fieldErrors[field] && <small id={`delivery-${field}-error`} role="alert">{fieldErrors[field]}</small>}</label>)}<label className={fieldErrors.delivery_instructions ? "has-error" : ""} htmlFor="delivery-instructions">Delivery instructions (optional)<textarea id="delivery-instructions" name="delivery_instructions" rows="3" maxLength={500} value={address.delivery_instructions} onChange={(event) => updateAddress("delivery_instructions", event.target.value)} />{fieldErrors.delivery_instructions && <small role="alert">{fieldErrors.delivery_instructions}</small>}</label></form>{address.recipient_name.trim() && <section className="checkout-address-review" aria-label="Delivery address review"><strong>Delivering to {address.recipient_name.trim()}</strong><span>{[address.house_building, address.street_locality, address.landmark, address.city, address.state, address.postal_code].map((value) => value.trim()).filter(Boolean).join(", ")}</span><span>{address.phone.trim()}</span>{address.delivery_instructions.trim() && <span>Instructions: {address.delivery_instructions.trim()}</span>}</section>}<h2>Order items</h2>{cart.map((item) => <div className="checkout-line" key={item.id}><span>{item.quantity} × {item.title}{item.variation?.name && item.variation.name !== "no_variant" ? ` · ${item.variation.name}` : ""}</span><strong>{formatCurrency(Number(item.base_price) * Number(item.quantity))}</strong></div>)}<button className="back-link" type="button" onClick={() => navigate("/cart")}><ArrowLeft size={15} /> Edit cart</button></div><CartSummary subtotal={subtotal} checkout onCheckout={submitOrder} loading={placing || cartUpdating} /></div> : cartLoading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading your saved cart…</div> : <EmptyState title="Your cart is empty" action={() => navigate("/menu")}>Add a dish before continuing to checkout.</EmptyState>}</section>;
+  return <section className="checkout-page"><PageHeading kicker="CHECKOUT" title="Review your order">Add delivery details, then review before placing your order.</PageHeading>{error && <div className="page-error" role="alert">{error}</div>}{cart.length ? <div className="checkout-layout"><div className="checkout-review"><div className="checkout-info-card"><CreditCard size={18} /><div><strong>No online payment is collected here</strong><p>Payment and any additional charges are handled according to the restaurant’s checkout process.</p></div></div><h2>Delivery details</h2><form className="delivery-address-form" onSubmit={(event) => { event.preventDefault(); submitOrder(); }}>{fields.map(([field, label, type, required]) => <label className={fieldErrors[field] ? "has-error" : ""} key={field} htmlFor={`delivery-${field}`}>{label}{required && <span aria-hidden="true"> *</span>}<input id={`delivery-${field}`} name={field} type={type} value={address[field]} maxLength={({ recipient_name: 100, phone: 20, house_building: 100, street_locality: 200, landmark: 150, city: 100, state: 100, postal_code: 6 })[field]} autoComplete={({ recipient_name: "name", phone: "tel", house_building: "address-line1", street_locality: "address-line2", city: "address-level2", state: "address-level1", postal_code: "postal-code" })[field]} onChange={(event) => updateAddress(field, event.target.value)} aria-invalid={Boolean(fieldErrors[field])} aria-describedby={fieldErrors[field] ? `delivery-${field}-error` : undefined} />{fieldErrors[field] && <small id={`delivery-${field}-error`} role="alert">{fieldErrors[field]}</small>}</label>)}<label className={fieldErrors.delivery_instructions ? "has-error" : ""} htmlFor="delivery-instructions">Delivery instructions (optional)<textarea id="delivery-instructions" name="delivery_instructions" rows="3" maxLength={500} value={address.delivery_instructions} onChange={(event) => updateAddress("delivery_instructions", event.target.value)} />{fieldErrors.delivery_instructions && <small role="alert">{fieldErrors.delivery_instructions}</small>}</label></form>{address.recipient_name.trim() && <section className="checkout-address-review" aria-label="Delivery address review"><strong>Delivering to {address.recipient_name.trim()}</strong><span>{[address.house_building, address.street_locality, address.landmark, address.city, address.state, address.postal_code].map((value) => value.trim()).filter(Boolean).join(", ")}</span><span>{address.phone.trim()}</span>{address.delivery_instructions.trim() && <span>Instructions: {address.delivery_instructions.trim()}</span>}</section>}<h2>Order items</h2>{cart.map((item) => <div className="checkout-line" key={item.id}><span>{item.quantity} × {item.title}{item.variation?.name && item.variation.name !== "no_variant" ? ` · ${item.variation.name}` : ""}</span><strong>{formatCurrency(Number(item.base_price) * Number(item.quantity))}</strong></div>)}<CouponOffersPanel couponCode={couponCode} couponPreview={couponPreview} couponError={couponError} onApply={onApplyCoupon} onRemove={onRemoveCoupon} /><LoyaltyPanel redemptionPoints={loyaltyPoints} redemptionError={loyaltyError} onApplyRedemption={onApplyLoyaltyPoints} onRemoveRedemption={onRemoveLoyaltyPoints} allowRedemption /><button className="back-link" type="button" onClick={() => navigate("/cart")}><ArrowLeft size={15} /> Edit cart</button></div><CartSummary subtotal={subtotal} checkout onCheckout={submitOrder} loading={placing || cartUpdating} priceBreakdown={couponPreview?.price_breakdown} /></div> : cartLoading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading your saved cart…</div> : <EmptyState title="Your cart is empty" action={() => navigate("/menu")}>Add a dish before continuing to checkout.</EmptyState>}</section>;
 }
 
 function DeliveryAddressView({ address }) {
@@ -506,7 +730,7 @@ export function OrderStatus({ status }) {
 }
 
 export function OrderCard({ order, navigate, onReorder, onCancel, cancelling }) {
-  return <article className="order-card"><div className="order-card-top"><div><p className="eyebrow">ORDER</p><button className="order-id-link" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>{order.order_id}<ChevronRight size={15} /></button></div><OrderStatus status={order.status} /></div><div className="order-card-items">{orderItems(order).slice(0, 3).map((item, index) => <span key={`${item.item_id || item.title || "item"}-${index}`}>{item.title || item.item_title || item.name || "Menu item"}{item.quantity ? ` × ${item.quantity}` : ""}</span>)}</div>{order.delivery_address && <p className="order-address-summary">Delivering to {order.delivery_address.recipient_name} · {order.delivery_address.city}</p>}<div className="order-card-meta"><span><Clock3 size={13} />{order.created_at ? new Date(order.created_at).toLocaleString() : "Date unavailable"}</span><strong>{formatCurrency(order.subtotal)}</strong></div><div className="order-card-actions"><button className="secondary-action" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>View details</button><button className="text-action" type="button" onClick={() => onReorder(order.order_id)}>Reorder with FoodAI</button>{String(order.status).toLowerCase() === "confirmed" && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</div></article>;
+  return <article className="order-card"><div className="order-card-top"><div><p className="eyebrow">ORDER</p><button className="order-id-link" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>{order.order_id}<ChevronRight size={15} /></button></div><OrderStatus status={order.status} /></div><div className="order-card-items">{orderItems(order).slice(0, 3).map((item, index) => <span key={`${item.item_id || item.title || "item"}-${index}`}>{item.title || item.item_title || item.name || "Menu item"}{item.quantity ? ` × ${item.quantity}` : ""}</span>)}</div>{order.delivery_address && <p className="order-address-summary">Delivering to {order.delivery_address.recipient_name} · {order.delivery_address.city}</p>}<div className="order-card-meta"><span><Clock3 size={13} />{order.created_at ? new Date(order.created_at).toLocaleString() : "Date unavailable"}</span><strong>{formatCurrency(order.final_total ?? order.subtotal)}</strong></div><div className="order-card-actions"><button className="secondary-action" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>View details</button><button className="text-action" type="button" onClick={() => onReorder(order.order_id)}>Reorder with FoodAI</button>{String(order.status).toLowerCase() === "confirmed" && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</div></article>;
 }
 
 export function OrdersPage({ navigate, onReorder, onCancel, cancellingId, actionError = "" }) {
@@ -563,7 +787,7 @@ export function OrderConfirmationPage({ order, loading, error, navigate, onCance
   if (error || !order) return <EmptyState title="Order details unavailable" action={() => navigate("/orders")}>{error || "We couldn’t find this order."}</EmptyState>;
   const cancelled = ["cancelled", "canceled"].includes(String(order.status).toLowerCase());
   const confirmed = String(order.status).toLowerCase() === "confirmed";
-  return <section className="order-confirmation"><div className="confirmation-mark"><CheckCircle2 size={26} /></div><p className="eyebrow">ORDER DETAILS</p><h1>{cancelled ? "This order was cancelled." : confirmed ? "Thank you for your order." : "Order status"}</h1><p className="confirmation-copy">{cancelled ? "The restaurant confirmed cancellation of this order." : confirmed ? "This order is confirmed and saved in your order history." : "The restaurant has not confirmed this order status."}</p>{actionError && <div className="page-error" role="alert">{actionError}</div>}<article className="order-detail-card"><div className="order-card-top"><div><small>Order ID</small><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><div className="order-detail-meta"><span>{order.restaurant_name || "Restaurant"}</span><span>{order.created_at ? new Date(order.created_at).toLocaleString() : ""}</span></div><DeliveryAddressView address={order.delivery_address} />{orderItems(order).map((item, index) => <div className="checkout-line" key={`${item.item_id || item.title || "item"}-${index}`}><span>{item.quantity || 1} × {item.title || item.item_title || item.name || "Menu item"}</span><strong>{formatCurrency(Number(item.base_price || item.price || 0) * Number(item.quantity || 1))}</strong></div>)}<div className="cart-total detail-total"><span>Recorded subtotal</span><strong>{formatCurrency(order.subtotal)}</strong></div><p className="cart-summary-note">This recorded item subtotal is not a payment receipt or checkout total.</p>{confirmed && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</article><div className="confirmation-actions"><button className="primary-action" type="button" onClick={() => navigate("/orders")}>View my orders <ArrowRight size={15} /></button><button className="secondary-action" type="button" onClick={() => navigate("/menu")}>Back to menu</button></div></section>;
+  return <section className="order-confirmation"><div className="confirmation-mark"><CheckCircle2 size={26} /></div><p className="eyebrow">ORDER DETAILS</p><h1>{cancelled ? "This order was cancelled." : confirmed ? "Thank you for your order." : "Order status"}</h1><p className="confirmation-copy">{cancelled ? "The restaurant confirmed cancellation of this order." : confirmed ? "This order is confirmed and saved in your order history." : "The restaurant has not confirmed this order status."}</p>{actionError && <div className="page-error" role="alert">{actionError}</div>}<article className="order-detail-card"><div className="order-card-top"><div><small>Order ID</small><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><div className="order-detail-meta"><span>{order.restaurant_name || "Restaurant"}</span><span>{order.created_at ? new Date(order.created_at).toLocaleString() : ""}</span></div><DeliveryAddressView address={order.delivery_address} />{orderItems(order).map((item, index) => <div className="checkout-line" key={`${item.item_id || item.title || "item"}-${index}`}><span>{item.quantity || 1} × {item.title || item.item_title || item.name || "Menu item"}</span><strong>{formatCurrency(Number(item.base_price || item.price || 0) * Number(item.quantity || 1))}</strong></div>)}<div className="cart-total detail-total"><span>Item subtotal</span><strong>{formatCurrency(order.subtotal)}</strong></div>{Number(order.discount_amount) > 0 && <div className="cart-total detail-total"><span>Coupon {order.coupon_code || ""}</span><strong>−{formatCurrency(order.discount_amount)}</strong></div>}<div className="cart-total detail-total"><span>Order total (before restaurant charges)</span><strong>{formatCurrency(order.final_total ?? order.subtotal)}</strong></div><p className="cart-summary-note">This is the item total after the displayed coupon discount. Delivery charges and payment are not handled by this checkout.</p>{confirmed && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</article><div className="confirmation-actions"><button className="primary-action" type="button" onClick={() => navigate("/orders")}>View my orders <ArrowRight size={15} /></button><button className="secondary-action" type="button" onClick={() => navigate("/menu")}>Back to menu</button></div></section>;
 }
 
 export function AssistantPage({ restaurant, messages, input, setInput, sending, onSend, deliveryAddressRequest, deliveryAddressDraft = {}, deliveryAddressError = "", onSaveDeliveryAddress, deliveryOrderReview, onEditDeliveryAddress, onConfirmDeliveryOrder, onCancelCheckout }) {
@@ -677,6 +901,7 @@ export function ProfilePage({ user, onSignOut }) {
           <button className="cancel-order profile-signout" type="button" onClick={onSignOut}>Sign out</button>
         </article>
         <div className="preferences-column">
+          <LoyaltyPanel />
           <section className="preferences-card saved-preferences" aria-labelledby="saved-preferences-title" aria-live="polite">
             <p className="eyebrow">PERSONALIZATION</p>
             <h2 id="saved-preferences-title">Your saved food preferences</h2>

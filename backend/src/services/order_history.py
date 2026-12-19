@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.db.models import OrderHistory
+from decimal import Decimal
 
 
 def create_order_history(
@@ -21,6 +22,11 @@ def create_order_history(
     total_items: int,
     items: list[dict[str, Any]],
     delivery_address: dict[str, Any] | None = None,
+    discount_amount: Decimal | float = Decimal("0.00"),
+    loyalty_discount_amount: Decimal | float = Decimal("0.00"),
+    loyalty_points_redeemed: int = 0,
+    final_total: Decimal | float | None = None,
+    coupon_code: str | None = None,
 ) -> OrderHistory:
     existing = db.scalar(
         select(OrderHistory).where(
@@ -40,6 +46,15 @@ def create_order_history(
         subdomain=subdomain,
         status=status,
         subtotal=subtotal,
+        discount_amount=discount_amount,
+        loyalty_discount_amount=loyalty_discount_amount,
+        loyalty_points_redeemed=loyalty_points_redeemed,
+        final_total=(
+            final_total
+            if final_total is not None
+            else Decimal(str(subtotal)) - Decimal(str(discount_amount))
+        ),
+        coupon_code=coupon_code,
         total_items=total_items,
         items_json=json.dumps(items),
         delivery_address_json=(

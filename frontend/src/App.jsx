@@ -459,6 +459,25 @@ function App({ authenticatedUser, onSignOut }) {
 
     return newSession;
   });
+  const [appliedCoupon, setAppliedCoupon] = useState(() => {
+    try {
+      return sessionStorage.getItem(`food_agent_coupon:${sessionId}`) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [appliedLoyaltyPoints, setAppliedLoyaltyPoints] = useState(() => {
+    try {
+      const points = Number(sessionStorage.getItem(`food_agent_loyalty_points:${sessionId}`));
+      return Number.isSafeInteger(points) && points > 0 ? points : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [couponPreview, setCouponPreview] = useState(null);
+  const [couponError, setCouponError] = useState("");
+  const [loyaltyError, setLoyaltyError] = useState("");
+  const pricingPreviewRequestRef = useRef(0);
   const initializedMenu = useRef(false);
 
   const activeRestaurantSubdomain =
@@ -1280,11 +1299,10 @@ function App({ authenticatedUser, onSignOut }) {
       setPlacingOrder(true);
       setCheckoutError("");
 
-      const cartFingerprint = JSON.stringify(
-        {
-          restaurant: restaurantContext.name,
-          subdomain: restaurantContext.subdomain,
-          items: cartForActiveRestaurant
+      const checkoutFingerprint = {
+        restaurant: restaurantContext.name,
+        subdomain: restaurantContext.subdomain,
+        items: cartForActiveRestaurant
           .map((item) => ({
             itemKey: item.item_key || item.key,
             itemId: item.item_id || item.itemId,
@@ -1292,8 +1310,10 @@ function App({ authenticatedUser, onSignOut }) {
             variationId: item.variation_id || item.variationId || null,
           }))
           .sort((left, right) => String(left.itemKey).localeCompare(String(right.itemKey))),
-        }
-      );
+      };
+      if (appliedCoupon) checkoutFingerprint.couponCode = appliedCoupon;
+      if (appliedLoyaltyPoints > 0) checkoutFingerprint.loyaltyPoints = appliedLoyaltyPoints;
+      const cartFingerprint = JSON.stringify(checkoutFingerprint);
       let checkoutIntent = null;
       try {
         checkoutIntent = JSON.parse(
@@ -1306,11 +1326,15 @@ function App({ authenticatedUser, onSignOut }) {
         !checkoutIntent ||
         checkoutIntent.cartFingerprint !== cartFingerprint ||
         checkoutIntent.addressFingerprint !== JSON.stringify(deliveryAddress) ||
+        (checkoutIntent.couponCode || null) !== (appliedCoupon || null) ||
+        (checkoutIntent.loyaltyPoints || 0) !== appliedLoyaltyPoints ||
         typeof checkoutIntent.idempotencyKey !== "string"
       ) {
         checkoutIntent = {
           cartFingerprint,
           addressFingerprint: JSON.stringify(deliveryAddress),
+          couponCode: appliedCoupon || null,
+          loyaltyPoints: appliedLoyaltyPoints,
           idempotencyKey: crypto.randomUUID(),
         };
         sessionStorage.setItem(
@@ -1319,6 +1343,12 @@ function App({ authenticatedUser, onSignOut }) {
         );
       }
 
+      const checkoutBody = {
+        confirm: true,
+        delivery_address: deliveryAddress,
+      };
+      if (appliedCoupon) checkoutBody.coupon_code = appliedCoupon;
+      if (appliedLoyaltyPoints > 0) checkoutBody.loyalty_points = appliedLoyaltyPoints;
       const response = await fetchWithTimeout(
         "/api/cart/checkout",
         {
@@ -1327,10 +1357,7 @@ function App({ authenticatedUser, onSignOut }) {
             "Content-Type": "application/json",
             "Idempotency-Key": checkoutIntent.idempotencyKey,
           },
-          body: JSON.stringify({
-            confirm: true,
-            delivery_address: deliveryAddress,
-          }),
+          body: JSON.stringify(checkoutBody),
         }
       );
 
@@ -1340,7 +1367,12 @@ function App({ authenticatedUser, onSignOut }) {
         if (response.headers.get("X-Checkout-Intent-Completed") === "true") {
           sessionStorage.removeItem(checkoutIntentStorageKey);
         }
-        throw new Error(friendlyCartError(response.status, data?.detail, "checkout"));
+        const detail = typeof data?.detail === "string" ? data.detail : data?.detail?.message;
+        throw new Error(
+          response.status >= 500
+            ? friendlyCartError(response.status, data?.detail, "checkout")
+            : detail || friendlyCartError(response.status, data?.detail, "checkout")
+        );
       }
 
       if (
@@ -1361,6 +1393,7 @@ function App({ authenticatedUser, onSignOut }) {
 
       sessionStorage.removeItem(checkoutIntentStorageKey);
       sessionStorage.removeItem(`food_agent_delivery_address:${sessionId}`);
+      clearPricingSelection();
 
       const confirmedOrder = {
         ...data,
@@ -1389,7 +1422,7 @@ function App({ authenticatedUser, onSignOut }) {
         ...previous,
         {
           role: "assistant",
-          content: `Your order ${confirmedOrder.order_id} has been confirmed! \u{1F389} Your subtotal is \u20B9${confirmedOrder.subtotal.toFixed(2)}.`,
+          content: `Your order ${confirmedOrder.order_id} has been confirmed! \u{1F389} Your total is \u20B9${Number(confirmedOrder.final_total ?? confirmedOrder.subtotal).toFixed(2)}.`,
         },
       ]);
       navigate(`/orders/${encodeURIComponent(confirmedOrder.order_id)}`);
@@ -1401,6 +1434,170 @@ function App({ authenticatedUser, onSignOut }) {
       checkoutInFlight.current = false;
       setPlacingOrder(false);
     }
+
+  }
+
+  const requestPricingPreview = useCallback(async ({
+    couponCode = appliedCoupon,
+    loyaltyPoints = appliedLoyaltyPoints,
+  } = {}) => {
+    const requestVersion = ++pricingPreviewRequestRef.current;
+    const body = {};
+    if (couponCode) body.coupon_code = couponCode;
+    if (loyaltyPoints > 0) body.loyalty_points = loyaltyPoints;
+    if (!body.coupon_code && !body.loyalty_points) return null;
+    const headers = {};
+    try {
+      const checkoutIntent = JSON.parse(
+        sessionStorage.getItem(checkoutIntentStorageKey) || "null",
+      );
+      if (
+        checkoutIntent?.couponCode === (couponCode || null) &&
+        (checkoutIntent?.loyaltyPoints || 0) === loyaltyPoints &&
+        typeof checkoutIntent?.idempotencyKey === "string"
+      ) {
+        headers["Idempotency-Key"] = checkoutIntent.idempotencyKey;
+      }
+    } catch {
+      // The preview remains safe without a retry key when stored checkout state is malformed.
+    }
+    try {
+      const response = await apiRequest("/api/offers/validate", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const detail = typeof data?.detail === "string" ? data.detail : data?.detail?.message;
+        throw new Error(detail || "The selected checkout discounts could not be validated.");
+      }
+      if (
+        (data?.coupon_code !== null && typeof data?.coupon_code !== "string") ||
+        !data.price_breakdown ||
+        !Number.isSafeInteger(data.price_breakdown.loyalty_points_redeemed) ||
+        ![
+          "item_subtotal",
+          "eligible_subtotal",
+          "promotion_discount",
+          "loyalty_discount",
+          "final_total",
+        ].every((field) => Number.isFinite(Number(data.price_breakdown[field])))
+      ) {
+        throw new Error("The offers service returned an invalid price preview.");
+      }
+      if (requestVersion !== pricingPreviewRequestRef.current) return null;
+      return data;
+    } catch (error) {
+      if (requestVersion === pricingPreviewRequestRef.current) throw error;
+      return null;
+    }
+  }, [appliedCoupon, appliedLoyaltyPoints, checkoutIntentStorageKey]);
+
+  async function applyCoupon(code) {
+    setCouponError("");
+    try {
+      const data = await requestPricingPreview({ couponCode: code });
+      if (!data) return false;
+      setAppliedCoupon(data.coupon_code);
+      setCouponPreview(data);
+      sessionStorage.setItem(`food_agent_coupon:${sessionId}`, data.coupon_code);
+      return true;
+    } catch (error) {
+      setCouponError(error.message || "This coupon could not be applied.");
+      return false;
+    }
+  }
+
+  async function applyLoyaltyPoints(points) {
+    setLoyaltyError("");
+    try {
+      const normalizedPoints = Number(points);
+      if (!Number.isSafeInteger(normalizedPoints) || normalizedPoints <= 0) {
+        throw new Error("Enter a positive whole number of loyalty points.");
+      }
+      const data = await requestPricingPreview({ loyaltyPoints: normalizedPoints });
+      if (!data) return false;
+      setAppliedLoyaltyPoints(normalizedPoints);
+      setCouponPreview(data);
+      sessionStorage.setItem(
+        `food_agent_loyalty_points:${sessionId}`,
+        String(normalizedPoints),
+      );
+      return true;
+    } catch (error) {
+      setLoyaltyError(error.message || "The selected points could not be validated.");
+      return false;
+    }
+  }
+
+  async function removeCoupon() {
+    setAppliedCoupon("");
+    sessionStorage.removeItem(`food_agent_coupon:${sessionId}`);
+    setCouponError("");
+    if (appliedLoyaltyPoints > 0) {
+      try {
+        const data = await requestPricingPreview({
+          couponCode: null,
+          loyaltyPoints: appliedLoyaltyPoints,
+        });
+        if (data) setCouponPreview(data);
+      } catch (error) {
+        setLoyaltyError(error.message || "The selected points could not be validated.");
+      }
+    } else {
+      ++pricingPreviewRequestRef.current;
+      setCouponPreview(null);
+    }
+  }
+
+  async function removeLoyaltyPoints() {
+    setAppliedLoyaltyPoints(0);
+    sessionStorage.removeItem(`food_agent_loyalty_points:${sessionId}`);
+    setLoyaltyError("");
+    if (appliedCoupon) {
+      try {
+        const data = await requestPricingPreview({
+          couponCode: appliedCoupon,
+          loyaltyPoints: 0,
+        });
+        if (data) setCouponPreview(data);
+      } catch (error) {
+        setCouponError(error.message || "This coupon could not be revalidated.");
+      }
+    } else {
+      ++pricingPreviewRequestRef.current;
+      setCouponPreview(null);
+    }
+  }
+
+  useEffect(() => {
+    if (!appliedCoupon && appliedLoyaltyPoints <= 0) return undefined;
+    if (
+      couponPreview?.coupon_code === (appliedCoupon || null) &&
+      Number(couponPreview?.price_breakdown?.loyalty_points_redeemed || 0) ===
+        appliedLoyaltyPoints
+    ) return undefined;
+    let active = true;
+    requestPricingPreview().then((data) => {
+      if (active && data) setCouponPreview(data);
+    }).catch((error) => {
+      if (!active) return;
+      if (appliedCoupon) setCouponError(error.message || "This coupon could not be revalidated.");
+      if (appliedLoyaltyPoints > 0) setLoyaltyError(error.message || "The selected points could not be revalidated.");
+    });
+    return () => { active = false; };
+  }, [appliedCoupon, appliedLoyaltyPoints, couponPreview, requestPricingPreview]);
+
+  function clearPricingSelection() {
+    ++pricingPreviewRequestRef.current;
+    setAppliedCoupon("");
+    setAppliedLoyaltyPoints(0);
+    setCouponPreview(null);
+    setCouponError("");
+    setLoyaltyError("");
+    sessionStorage.removeItem(`food_agent_coupon:${sessionId}`);
+    sessionStorage.removeItem(`food_agent_loyalty_points:${sessionId}`);
   }
 
   async function cancelOrder(targetOrder = order) {
@@ -1487,10 +1684,10 @@ function App({ authenticatedUser, onSignOut }) {
       pageContent = loadingMenu ? <AppLoadingState text="Loading dish details..." /> : <DishDetailsPage item={activeDish} selectedVariation={activeDishVariation} setSelectedVariation={(variation) => { setSelectedVariation(variation); setSelectedVariationItemId(activeDish?.id); }} quantity={variationQuantity} setQuantity={setVariationQuantity} onAdd={addFromDetails} navigate={navigate} adding={cartUpdating} remainingQuantity={activeDishRemainingQuantity} />;
       break;
     case "cart":
-      pageContent = <CartPage cart={cartForActiveRestaurant} cartCount={cartItemCount} menu={menu} subtotal={subtotal} updating={cartUpdating} loading={cartLoading} loadError={cartLoadError} onRetry={() => void syncCartFromAI(sessionId, activeRestaurantContext?.name, activeRestaurantContext?.subdomain)} onAdd={addToCart} onDecrease={decreaseQuantity} onRemove={removeFromCart} onClear={clearCart} navigate={navigate} />;
+      pageContent = <CartPage cart={cartForActiveRestaurant} cartCount={cartItemCount} menu={menu} subtotal={subtotal} updating={cartUpdating} loading={cartLoading} loadError={cartLoadError} onRetry={() => void syncCartFromAI(sessionId, activeRestaurantContext?.name, activeRestaurantContext?.subdomain)} onAdd={addToCart} onDecrease={decreaseQuantity} onRemove={removeFromCart} onClear={clearCart} navigate={navigate} couponCode={appliedCoupon} couponPreview={couponPreview} couponError={couponError} onApplyCoupon={applyCoupon} onRemoveCoupon={removeCoupon} />;
       break;
     case "checkout":
-      pageContent = <CheckoutPage cart={cartForActiveRestaurant} subtotal={subtotal} placing={placingOrder} cartUpdating={cartUpdating} cartLoading={cartLoading} error={checkoutError} onPlaceOrder={placeOrder} navigate={navigate} storageKey={`food_agent_delivery_address:${sessionId}`} />;
+      pageContent = <CheckoutPage cart={cartForActiveRestaurant} subtotal={subtotal} placing={placingOrder} cartUpdating={cartUpdating} cartLoading={cartLoading} error={checkoutError} onPlaceOrder={placeOrder} navigate={navigate} storageKey={`food_agent_delivery_address:${sessionId}`} couponCode={appliedCoupon} couponPreview={couponPreview} couponError={couponError} onApplyCoupon={applyCoupon} onRemoveCoupon={removeCoupon} loyaltyPoints={appliedLoyaltyPoints} loyaltyError={loyaltyError} onApplyLoyaltyPoints={applyLoyaltyPoints} onRemoveLoyaltyPoints={removeLoyaltyPoints} />;
       break;
     case "orders":
       pageContent = <OrdersPage navigate={navigate} onReorder={(orderId) => { void sendMessage(null, `Reorder order ${orderId}`); navigate("/assistant"); }} onCancel={cancelOrder} cancellingId={cancellingOrderId} actionError={orderActionError} />;

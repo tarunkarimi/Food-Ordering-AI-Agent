@@ -103,6 +103,21 @@ class MenuOrder(OrderBase):
         ),
         CheckConstraint("status IN ('confirmed', 'cancelled')", name="ck_menu_order_status"),
         CheckConstraint("subtotal >= 0", name="ck_menu_order_subtotal_nonnegative"),
+        CheckConstraint("discount_amount >= 0", name="ck_menu_order_discount_nonnegative"),
+        CheckConstraint("discount_amount <= subtotal", name="ck_menu_order_discount_lte_subtotal"),
+        CheckConstraint(
+            "loyalty_discount_amount >= 0",
+            name="ck_menu_order_loyalty_discount_nonnegative",
+        ),
+        CheckConstraint(
+            "loyalty_points_redeemed >= 0",
+            name="ck_menu_order_loyalty_points_nonnegative",
+        ),
+        CheckConstraint(
+            "discount_amount + loyalty_discount_amount <= subtotal",
+            name="ck_menu_order_combined_discount_lte_subtotal",
+        ),
+        CheckConstraint("final_total >= 0", name="ck_menu_order_final_total_nonnegative"),
         {"schema": MENU_SCHEMA},
     )
 
@@ -114,6 +129,15 @@ class MenuOrder(OrderBase):
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     subtotal: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    discount_amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
+    loyalty_discount_amount: Mapped[float] = mapped_column(
+        Numeric(12, 2), nullable=False, default=0
+    )
+    loyalty_points_redeemed: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    final_total: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
+    coupon_code: Mapped[str | None] = mapped_column(String(64))
     delivery_address_json: Mapped[str | None] = mapped_column(Text)
     cancellation_reason: Mapped[str | None] = mapped_column(String(255))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -185,6 +209,11 @@ def serialize_order(order: MenuOrder) -> dict[str, Any]:
             for item in order.items
         ],
         "subtotal": float(order.subtotal),
+        "discount_amount": float(order.discount_amount),
+        "loyalty_discount_amount": float(order.loyalty_discount_amount),
+        "loyalty_points_redeemed": order.loyalty_points_redeemed,
+        "final_total": float(order.final_total),
+        "coupon_code": order.coupon_code,
         "status": order.status,
     }
 
@@ -215,7 +244,9 @@ class PostgresOrderRepository:
                     raise OrderStorageUnavailable
                 connection.execute(text(
                     "SELECT id, user_id, subdomain, idempotency_key, "
-                    "request_fingerprint, status FROM menu_backend.orders LIMIT 0"
+                    "request_fingerprint, status, discount_amount, final_total, coupon_code, "
+                    "loyalty_discount_amount, loyalty_points_redeemed "
+                    "FROM menu_backend.orders LIMIT 0"
                 ))
                 connection.execute(text(
                     "SELECT id, order_id, position, item_id, title, quantity, "
@@ -272,6 +303,15 @@ class PostgresOrderRepository:
                     request_fingerprint=fingerprint,
                     status="confirmed",
                     subtotal=order["subtotal"],
+                    discount_amount=order.get("discount_amount", 0),
+                    loyalty_discount_amount=order.get(
+                        "loyalty_discount_amount", 0
+                    ),
+                    loyalty_points_redeemed=order.get(
+                        "loyalty_points_redeemed", 0
+                    ),
+                    final_total=order.get("final_total", order["subtotal"]),
+                    coupon_code=order.get("coupon_code"),
                     delivery_address_json=(
                         json.dumps(order["delivery_address"], sort_keys=True, separators=(",", ":"))
                         if order.get("delivery_address") is not None else None

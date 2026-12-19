@@ -31,6 +31,24 @@ async function installSession(page) {
       await route.fulfill({ json: USER });
       return;
     }
+    if (path === "/api/offers" && method === "GET") {
+      await route.fulfill({ json: { offers: [] } });
+      return;
+    }
+    if (path === "/api/offers/loyalty" && method === "GET") {
+      await route.fulfill({
+        json: {
+          available_points: 0,
+          lifetime_earned_points: 0,
+          lifetime_redeemed_points: 0,
+          enabled: false,
+          earning_configured: false,
+          redemption_configured: false,
+          transactions: [],
+        },
+      });
+      return;
+    }
     if (path === "/menu-api/" && method === "GET") {
       await route.fulfill({ json: { restaurant_name: "Order Safety Kitchen", subdomain: "test", items: [ITEM] } });
       return;
@@ -107,7 +125,7 @@ test("checkout rejects a successful HTTP response without confirmed order eviden
 
   await page.getByRole("button", { name: "Place order" }).click();
 
-  await expect(page.getByRole("alert")).toContainText("did not confirm this order");
+  await expect(page.locator(".page-error")).toContainText("did not confirm this order");
   await expect(page).toHaveURL(/\/checkout$/);
   await expect(page.getByText(ITEM.title, { exact: false }).first()).toBeVisible();
   await expect(page.getByText("Thank you for your order.")).toHaveCount(0);
@@ -123,7 +141,7 @@ test("cancellation rejects a mismatched order response and leaves displayed stat
 
   await page.getByRole("button", { name: "Cancel order" }).click();
 
-  await expect(page.getByRole("alert")).toContainText("did not confirm cancellation");
+  await expect(page.locator(".page-error")).toContainText("did not confirm cancellation");
   await expect(page.getByText("confirmed", { exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "This order was cancelled." })).toHaveCount(0);
   expect(requests).toContain(`DELETE /api/cart/orders/${ORDER_ID}`);

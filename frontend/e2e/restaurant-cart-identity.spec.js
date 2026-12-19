@@ -32,6 +32,24 @@ test("cart and checkout keep the selected restaurant through refresh and restaur
       await route.fulfill({ json: USER });
       return;
     }
+    if (path === "/api/offers" && method === "GET") {
+      await route.fulfill({ json: { offers: [] } });
+      return;
+    }
+    if (path === "/api/offers/loyalty" && method === "GET") {
+      await route.fulfill({
+        json: {
+          available_points: 0,
+          lifetime_earned_points: 0,
+          lifetime_redeemed_points: 0,
+          enabled: false,
+          earning_configured: false,
+          redemption_configured: false,
+          transactions: [],
+        },
+      });
+      return;
+    }
     if (path === "/api/restaurants/favorites" && method === "GET") {
       await route.fulfill({ json: { favorites: [] } });
       return;

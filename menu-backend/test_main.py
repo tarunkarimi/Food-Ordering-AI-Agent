@@ -120,6 +120,11 @@ class MemoryOrderRepository:
             "subdomain": order["subdomain"],
             "items": order["items"],
             "subtotal": order["subtotal"],
+            "discount_amount": order.get("discount_amount", 0),
+            "loyalty_discount_amount": order.get("loyalty_discount_amount", 0),
+            "loyalty_points_redeemed": order.get("loyalty_points_redeemed", 0),
+            "final_total": order.get("final_total", order["subtotal"]),
+            "coupon_code": order.get("coupon_code"),
             "status": "confirmed",
             "_user_id": order["user_id"],
         }
@@ -485,6 +490,75 @@ def test_valid_order_creation_and_total_calculation():
     assert body["items"][0]["variation"]["id"] == "regular"
     assert body["items"][0]["variation"]["name"] == "Regular"
     assert body["items"][0]["base_price"] == 220.0
+
+
+def test_order_pricing_adjustment_is_bounded_by_authoritative_subtotal():
+    payload = valid_order()
+    payload["pricing_adjustment"] = {
+        "coupon_code": " SAVE20 ",
+        "discount_amount": "40.00",
+    }
+
+    response = client.post(
+        "/orders",
+        json=payload,
+        headers={"Idempotency-Key": "pricing-adjustment-valid-01"},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["subtotal"] == 440.0
+    assert body["discount_amount"] == 40.0
+    assert body["coupon_code"] == "SAVE20"
+    assert body["final_total"] == 400.0
+
+    payload = valid_order()
+    payload["pricing_adjustment"] = {
+        "coupon_code": "SAVE20",
+        "discount_amount": "440.01",
+    }
+    rejected = client.post(
+        "/orders",
+        json=payload,
+        headers={"Idempotency-Key": "pricing-adjustment-too-large-01"},
+    )
+    assert rejected.status_code == 422
+
+
+def test_combined_coupon_and_loyalty_adjustments_are_bounded_by_subtotal():
+    payload = valid_order()
+    payload["pricing_adjustment"] = {
+        "coupon_code": "SAVE20",
+        "discount_amount": "40.00",
+        "loyalty_discount_amount": "20.00",
+        "loyalty_points_redeemed": 40,
+    }
+    response = client.post(
+        "/orders",
+        json=payload,
+        headers={"Idempotency-Key": "coupon-loyalty-total-001"},
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["discount_amount"] == 40
+    assert body["loyalty_discount_amount"] == 20
+    assert body["loyalty_points_redeemed"] == 40
+    assert body["final_total"] == 380
+
+    payload = valid_order()
+    payload["pricing_adjustment"] = {
+        "coupon_code": "SAVE20",
+        "discount_amount": "300.00",
+        "loyalty_discount_amount": "200.00",
+        "loyalty_points_redeemed": 400,
+    }
+    rejected = client.post(
+        "/orders",
+        json=payload,
+        headers={"Idempotency-Key": "coupon-loyalty-over-total-001"},
+    )
+    assert rejected.status_code == 422
+    assert "combined discounts exceed" in rejected.json()["detail"].lower()
 
 
 def test_large_variation_uses_authoritative_price():

@@ -14,6 +14,13 @@ from src.db.models.ordering_intelligence import (
 from src.db.models.ordering_processed_order import (
     UserOrderingProcessedOrder,
 )
+from src.db.models.promotions import (
+    LoyaltyConfiguration,
+    LoyaltyRedemptionReservation,
+    LoyaltyTransaction,
+    Promotion,
+    PromotionRedemption,
+)
 from src.db.models.session import UserSession
 from src.db.models.user import User, UserVerificationCode
 from src.db.models.user_preferences import UserPreferences
@@ -22,8 +29,13 @@ __all__ = [
     "Cart",
     "CartItem",
     "LoginAttempt",
+    "LoyaltyConfiguration",
+    "LoyaltyRedemptionReservation",
+    "LoyaltyTransaction",
     "OrderHistory",
     "OrderOperation",
+    "Promotion",
+    "PromotionRedemption",
     "RestaurantFavorite",
     "RestaurantReview",
     "User",

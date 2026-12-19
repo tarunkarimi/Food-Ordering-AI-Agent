@@ -1,4 +1,4 @@
-﻿from unittest.mock import Mock, patch
+﻿from unittest.mock import ANY, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -43,6 +43,7 @@ def test_authenticated_order_cancellation_succeeds():
         with (
             patch("src.api.routes.cart.get_order_history", return_value=_owned_order()),
             patch("src.api.routes.cart.update_order_history_status"),
+            patch("src.api.routes.cart.reverse_order_points") as reverse_points,
             patch("src.api.routes.cart.begin_operation", return_value=_pending_operation()),
             patch("src.api.routes.cart.mark_upstream_confirmed"),
             patch("src.api.routes.cart.mark_operation_complete"),
@@ -73,6 +74,12 @@ def test_authenticated_order_cancellation_succeeds():
 
         mock_delete.assert_called_once()
         assert mock_delete.call_args.kwargs["params"] == {"subdomain": "test", "user_id": "123"}
+        reverse_points.assert_called_once_with(
+            ANY,
+            user_id=123,
+            order_id="order-123",
+            lifecycle_status="cancelled",
+        )
 
     finally:
         app.dependency_overrides.clear()

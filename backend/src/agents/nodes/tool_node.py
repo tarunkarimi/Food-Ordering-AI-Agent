@@ -24,6 +24,11 @@ from src.agents.tools.preferences import (
     update_my_preferences,
 )
 from src.agents.tools.recommendations import get_personalized_recommendations
+from src.agents.tools.offers import (
+    check_coupon_eligibility,
+    get_available_offers,
+    get_loyalty_balance,
+)
 from src.agents.tools.advanced_recommendation import advanced_recommend_food
 from src.agents.tools.testing import (
     generate_ai_test_cases,
@@ -52,6 +57,9 @@ tools = [
     get_my_preferences,
     update_my_preferences,
     get_personalized_recommendations,
+    get_available_offers,
+    check_coupon_eligibility,
+    get_loyalty_balance,
     advanced_recommend_food,
     generate_ai_test_cases,
     generate_ai_edge_cases,

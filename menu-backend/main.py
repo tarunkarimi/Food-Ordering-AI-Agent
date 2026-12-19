@@ -4,13 +4,15 @@ import json
 from math import isfinite
 import math
 import os
+import re
 from pathlib import Path
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from order_storage import (
     IdempotencyConflict,
     OrderRepository,
@@ -423,12 +425,38 @@ class OrderItemRequest(BaseModel):
     variation: Optional[Any] = None
 
 
+class PricingAdjustment(BaseModel):
+    coupon_code: str | None = Field(default=None, min_length=3, max_length=64)
+    discount_amount: Decimal = Field(
+        default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2
+    )
+    loyalty_discount_amount: Decimal = Field(
+        default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2
+    )
+    loyalty_points_redeemed: int = Field(default=0, strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def validate_adjustments(self):
+        if (self.coupon_code is None) != (self.discount_amount == 0):
+            raise ValueError("Coupon code and coupon discount must be provided together.")
+        if (self.loyalty_points_redeemed == 0) != (
+            self.loyalty_discount_amount == 0
+        ):
+            raise ValueError(
+                "Loyalty points and loyalty discount must be provided together."
+            )
+        if self.coupon_code is None and self.loyalty_points_redeemed == 0:
+            raise ValueError("At least one pricing adjustment must be provided.")
+        return self
+
+
 class OrderRequest(BaseModel):
     restaurant_name: str
     subdomain: str
     user_id: str = Field(min_length=1, max_length=128)
     items: list[OrderItemRequest] = Field(min_length=1)
     delivery_address: DeliveryAddress
+    pricing_adjustment: PricingAdjustment | None = None
 
 
 def require_menu_service_key(
@@ -861,7 +889,7 @@ def create_order(
     }
 
     confirmed_items = []
-    subtotal = 0.0
+    subtotal = Decimal("0.00")
 
     for submitted_item in order.items:
 
@@ -1171,10 +1199,10 @@ def create_order(
         # ---------------------------------------------------------
 
         subtotal += (
-            authoritative_price
+            Decimal(str(authoritative_price))
             * submitted_item.quantity
         )
-        if not isfinite(subtotal) or subtotal > 9_999_999_999.99:
+        if not subtotal.is_finite() or subtotal > Decimal("9999999999.99"):
             raise HTTPException(
                 status_code=422,
                 detail="Order total exceeds the supported range.",
@@ -1190,6 +1218,34 @@ def create_order(
             }
         )
 
+    subtotal = subtotal.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    discount_amount = Decimal("0.00")
+    loyalty_discount_amount = Decimal("0.00")
+    loyalty_points_redeemed = 0
+    coupon_code = None
+    if order.pricing_adjustment is not None:
+        adjustment = order.pricing_adjustment
+        if adjustment.coupon_code is not None:
+            coupon_code = adjustment.coupon_code.strip().upper()
+            if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{2,63}", coupon_code):
+                raise HTTPException(status_code=422, detail="Coupon code is invalid.")
+        discount_amount = adjustment.discount_amount.quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        loyalty_discount_amount = adjustment.loyalty_discount_amount.quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        loyalty_points_redeemed = adjustment.loyalty_points_redeemed
+        if discount_amount + loyalty_discount_amount > subtotal:
+            raise HTTPException(
+                status_code=422,
+                detail="The combined discounts exceed the eligible order amount.",
+            )
+    final_total = (
+        subtotal - discount_amount - loyalty_discount_amount
+    ).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
     try:
         created_order, replayed = repository.create_order({
             "restaurant_name": menu["restaurant_name"],
@@ -1198,7 +1254,12 @@ def create_order(
             "idempotency_key": idempotency_key,
             "request_fingerprint": fingerprint,
             "items": confirmed_items,
-            "subtotal": round(subtotal, 2),
+            "subtotal": float(subtotal),
+            "discount_amount": float(discount_amount),
+            "loyalty_discount_amount": float(loyalty_discount_amount),
+            "loyalty_points_redeemed": loyalty_points_redeemed,
+            "final_total": float(final_total),
+            "coupon_code": coupon_code,
             "delivery_address": order.delivery_address.model_dump(mode="json"),
         })
     except IdempotencyConflict as exc:

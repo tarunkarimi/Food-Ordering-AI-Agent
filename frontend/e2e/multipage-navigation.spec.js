@@ -22,7 +22,11 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
     delayNextCheckout: false,
     checkoutKeys: [],
     expectedCheckoutResourceFailures: 0,
+    expectedCouponResourceFailures: 0,
     preferences: { cuisine_preference: "South Indian", dietary_preference: "vegetarian" },
+    couponRedemptions: 0,
+    loyaltyRedemptions: 0,
+    pricingPreviewKeys: [],
     requests: [],
     unexpected: [],
   };
@@ -33,6 +37,10 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
       const text = message.text();
       if (state.expectedCheckoutResourceFailures > 0 && text.includes("503 (Service Unavailable)")) {
         state.expectedCheckoutResourceFailures -= 1;
+        return;
+      }
+      if (state.expectedCouponResourceFailures > 0 && text.includes("422 (Unprocessable Entity)")) {
+        state.expectedCouponResourceFailures -= 1;
         return;
       }
       pageErrors.push(text);
@@ -110,6 +118,8 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
       expect(body.confirm).toBe(true);
       expect(request.headers()["idempotency-key"]).toBeTruthy();
       state.checkoutKeys.push(request.headers()["idempotency-key"]);
+      if (body.coupon_code) expect(body.coupon_code).toBe("SAVE10");
+      expect(body.loyalty_points).toBe(10);
       if (state.failNextCheckout) {
         state.failNextCheckout = false;
         await route.fulfill({ status: 503, json: { detail: "Ordering service unavailable" } });
@@ -134,9 +144,74 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
         subtotal: lines.reduce((total, item) => total + item.base_price * item.quantity, 0),
         items: lines.map((item) => ({ ...item })),
       };
+      order.discount_amount = body.coupon_code ? Math.round(order.subtotal * 10) / 100 : 0;
+      order.loyalty_discount_amount = (body.loyalty_points || 0) * 0.5;
+      order.loyalty_points_redeemed = body.loyalty_points || 0;
+      order.final_total = order.subtotal - order.discount_amount - order.loyalty_discount_amount;
+      order.coupon_code = body.coupon_code || null;
+      if (body.coupon_code) state.couponRedemptions += 1;
+      if (body.loyalty_points) state.loyaltyRedemptions += 1;
       state.orders = [order, ...state.orders.filter((entry) => entry.order_id !== order.order_id)];
       state.cart.clear();
       await route.fulfill({ json: order });
+      return;
+    }
+    if (path === "/api/offers" && method === "GET") {
+      await route.fulfill({ json: { offers: [{
+        code: "SAVE10",
+        description: "10% off your eligible item subtotal.",
+        type: "percentage",
+        amount: "10.00",
+        minimum_order_value: "0.00",
+        maximum_discount: "50.00",
+        expires_at: null,
+      }] } });
+      return;
+    }
+    if (path === "/api/offers/validate" && method === "POST") {
+      const { coupon_code: code, loyalty_points: points = 0 } = request.postDataJSON();
+      if (points) state.pricingPreviewKeys.push(request.headers()["idempotency-key"]);
+      if (code && code !== "SAVE10") {
+        await route.fulfill({ status: 422, json: { detail: { message: "This coupon code is not valid." } } });
+        return;
+      }
+      const itemSubtotal = [...state.cart.values()].reduce((total, item) => total + item.base_price * item.quantity, 0);
+      const discount = code ? Math.round(itemSubtotal * 10) / 100 : 0;
+      const eligibleSubtotal = itemSubtotal - discount;
+      const loyaltyDiscount = points * 0.5;
+      if (loyaltyDiscount > eligibleSubtotal * 0.25) {
+        await route.fulfill({ status: 422, json: { detail: { message: "The requested points exceed the order redemption limit." } } });
+        return;
+      }
+      await route.fulfill({ json: {
+        coupon_code: code || null,
+        description: "10% off your eligible item subtotal.",
+        price_breakdown: {
+          item_subtotal: itemSubtotal.toFixed(2),
+          eligible_subtotal: eligibleSubtotal.toFixed(2),
+          promotion_discount: discount.toFixed(2),
+          loyalty_discount: loyaltyDiscount.toFixed(2),
+          loyalty_points_redeemed: points,
+          final_total: (eligibleSubtotal - loyaltyDiscount).toFixed(2),
+          currency: "INR",
+        },
+      } });
+      return;
+    }
+    if (path === "/api/offers/loyalty" && method === "GET") {
+      await route.fulfill({ json: {
+        available_points: 40,
+        lifetime_earned_points: 0,
+        lifetime_redeemed_points: 0,
+        enabled: true,
+        earning_configured: true,
+        redemption_configured: true,
+        minimum_redemption_points: 10,
+        max_redemption_points_per_order: 100,
+        max_redemption_percent: "25",
+        redemption_currency_per_point: "0.50",
+        transactions: [],
+      } });
       return;
     }
     if (path === "/api/orders" && method === "GET") {
@@ -224,10 +299,22 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
   await expect(page).toHaveURL(/\/cart$/);
   await expect(page.getByText("Route Test Dumplings", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: /Cart, 3 items/ })).toBeVisible();
+  await page.getByLabel("Coupon code").fill("WRONG");
+  state.expectedCouponResourceFailures += 1;
+  await page.locator(".coupon-entry").getByRole("button", { name: "Apply" }).click();
+  await expect(page.getByRole("alert")).toContainText("This coupon code is not valid.");
+  await page.getByLabel("Coupon code").fill("SAVE10");
+  await page.locator(".coupon-entry").getByRole("button", { name: "Apply" }).click();
+  await expect(page.locator(".coupon-applied")).toContainText("SAVE10 applied");
 
   await page.getByRole("button", { name: "Continue to checkout" }).click();
   await expect(page).toHaveURL(/\/checkout$/);
   await expect(page.getByText("No online payment is collected here")).toBeVisible();
+  await expect(page.locator(".loyalty-balance")).toContainText("40");
+  await page.getByLabel("Points to redeem").fill("10");
+  await page.getByRole("button", { name: "Preview points" }).click();
+  await expect(page.getByText("Coupon-eligible subtotal", { exact: true })).toBeVisible();
+  await expect(page.getByText("Loyalty discount", { exact: true })).toBeVisible();
   await page.getByLabel("Recipient name").fill("Synthetic Route Recipient");
   await page.getByLabel("Mobile number").fill("9876543210");
   await page.getByLabel("House / building").fill("1 Test House");
@@ -241,6 +328,9 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
   await expect(page.getByRole("alert")).toContainText("Your cart is saved; retry checkout safely.");
   await expect(page.locator(".checkout-line").filter({ hasText: "Route Test Dumplings" })).toBeVisible();
   expect(state.cart.size).toBeGreaterThan(0);
+  await page.getByRole("button", { name: "Preview points" }).click();
+  await expect(page.getByText("10 points selected for this checkout.")).toBeVisible();
+  expect(state.pricingPreviewKeys[1]).toBe(state.checkoutKeys[0]);
   state.delayNextCheckout = true;
   await page.getByRole("button", { name: "Place order" }).click();
   const placeOrderButton = page.getByRole("button", { name: "Placing order..." });
@@ -249,6 +339,8 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
   await expect(page).toHaveURL(/\/orders\/SYNTHETIC-ROUTE-ORDER-001$/);
   expect(state.checkoutKeys).toHaveLength(2);
   expect(state.checkoutKeys[0]).toBe(state.checkoutKeys[1]);
+  expect(state.couponRedemptions).toBe(1);
+  expect(state.loyaltyRedemptions).toBe(1);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Thank you for your order." })).toBeVisible();
 

@@ -415,6 +415,8 @@ function Run-DatabaseTests {
         "tests/test_chat_cart_service.py",
         "tests/test_chat_delivery_address.py",
         "tests/test_customer_engagement_api.py",
+        "tests/test_promotions_service.py",
+        "tests/test_promotions_api.py",
         "tests/test_chat_agent_service.py",
         "tests/test_order_tools.py",
         "tests/test_cart_tools.py",

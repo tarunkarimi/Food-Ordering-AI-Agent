@@ -28,6 +28,8 @@ from langgraph.prebuilt import InjectedState
 from src.services.http_resilience import request_read_with_retry
 from src.services.menu_backend import menu_service_headers
 from src.services.ordering_intelligence import is_menu_item_available
+from src.api.schemas.delivery_address import DeliveryAddress, DELIVERY_ADDRESS_LABELS
+from pydantic import ValidationError
 from src.observability import log_event
 
 
@@ -109,6 +111,82 @@ def _failure(message: str, tool_call_id: str) -> Command:
             ]
         }
     )
+
+
+def _build_current_order_items(cart: Cart, menu_items: list[dict]) -> list[dict]:
+    """Build order snapshots from current menu availability and prices."""
+    by_id = {str(item.get("id")): item for item in menu_items if isinstance(item, dict)}
+    result = []
+    for cart_item in cart.items:
+        menu_item = by_id.get(str(cart_item.item_id))
+        if (
+            menu_item is None
+            or str(menu_item.get("title", "")).strip().casefold()
+            != str(cart_item.title).strip().casefold()
+            or not is_menu_item_available(menu_item)
+        ):
+            raise ValueError("A cart item is no longer available. Refresh the cart and review again.")
+        variations = menu_item.get("variations", [])
+        if not isinstance(variations, list):
+            raise ValueError("Current menu variation data is invalid.")
+        for unit in cart_item.units:
+            if not _valid_stored_quantity(unit.quantity):
+                raise ValueError("Cart quantity is invalid.")
+            variation_id = unit.variation.id if unit.variation else None
+            variation = None
+            if variations:
+                current = next((
+                    entry for entry in variations
+                    if isinstance(entry, dict) and entry.get("id") == variation_id
+                ), None)
+                if current is None or not is_menu_item_available(current):
+                    raise ValueError("A selected variation is no longer available. Refresh the cart and review again.")
+                price = current.get("price", menu_item.get("base_price"))
+                variation = {
+                    "id": current["id"],
+                    "name": str(current.get("name", "")),
+                    "price": str(price),
+                }
+            else:
+                if variation_id is not None:
+                    raise ValueError("The selected item options have changed. Refresh the cart and review again.")
+                price = menu_item.get("base_price", menu_item.get("price"))
+            try:
+                authoritative_price = float(price)
+            except (TypeError, ValueError):
+                raise ValueError("Current menu pricing is invalid.") from None
+            if not _valid_price(authoritative_price):
+                raise ValueError("Current menu pricing is invalid.")
+            result.append({
+                "item_id": str(menu_item["id"]),
+                "title": str(menu_item["title"]),
+                "quantity": unit.quantity,
+                "base_price": authoritative_price,
+                "variation": variation,
+            })
+    return result
+
+
+def _valid_cart_structure(cart: Cart) -> bool:
+    """Reject malformed stored cart snapshots before collecting checkout data."""
+    if not isinstance(cart, Cart) or not cart.items:
+        return False
+    for item in cart.items:
+        if (
+            not isinstance(item.item_id, str)
+            or not item.item_id.strip()
+            or not isinstance(item.title, str)
+            or not item.title.strip()
+            or not item.units
+        ):
+            return False
+        if any(
+            not _valid_stored_quantity(unit.quantity)
+            or not _valid_price(unit.base_price)
+            for unit in item.units
+        ):
+            return False
+    return True
 
 
 def _place_order_with_outbox(
@@ -201,6 +279,7 @@ def _place_order_with_outbox(
                 subtotal=float(result["subtotal"]),
                 total_items=total_items,
                 items=payload["items"],
+                delivery_address=payload["delivery_address"],
             )
             operation.order_id = order_id
             mark_operation_complete(db, operation, response=result, commit=False)
@@ -213,12 +292,28 @@ def _place_order_with_outbox(
         return result, total_items
 
 
+MAX_CART_LINE_QUANTITY = 99
+
+
 def _valid_quantity(quantity: object) -> bool:
     return (
         isinstance(quantity, int)
         and not isinstance(quantity, bool)
         and quantity > 0
+        and quantity <= MAX_CART_LINE_QUANTITY
     )
+
+
+def _valid_removal_quantity(quantity: object) -> bool:
+    return (
+        isinstance(quantity, int)
+        and not isinstance(quantity, bool)
+        and quantity > 0
+    )
+
+
+def _valid_stored_quantity(quantity: object) -> bool:
+    return _valid_removal_quantity(quantity)
 
 
 def _valid_price(price: object) -> bool:
@@ -271,12 +366,15 @@ def add_cart(
     variation supplied by the LLM is ignored.
     """
 
+    if state.get("delivery_address_checkout_fingerprint"):
+        return _failure("An order is still being reconciled. Retry that confirmation before changing the cart.", tool_call_id)
+
     # ---------------------------------------------------------
     # 1. Validate quantity
     # ---------------------------------------------------------
     if not _valid_quantity(new_item.quantity):
         return _failure(
-            "Quantity must be greater than zero.",
+            f"Quantity must be between 1 and {MAX_CART_LINE_QUANTITY}.",
             tool_call_id
         )
 
@@ -479,6 +577,14 @@ def add_cart(
 
                     if existing_unit.key == item_key:
 
+                        if not _valid_quantity(
+                            existing_unit.quantity + new_item.quantity
+                        ):
+                            return _failure(
+                                f"A cart line cannot exceed {MAX_CART_LINE_QUANTITY} units.",
+                                tool_call_id,
+                            )
+
                         # Same item + same variation:
                         # increase quantity.
                         updated_units.append(
@@ -543,6 +649,8 @@ def add_cart(
         update={
             "cart": updated_cart,
             "order_confirmation_pending": False,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
 
             # Starting a new cart begins a new active-order lifecycle.
             # Keep the previous orderId/order_status available for status
@@ -574,12 +682,15 @@ def remove_from_cart(
     to determine which cart unit should be removed.
     """
 
+    if state.get("delivery_address_checkout_fingerprint"):
+        return _failure("An order is still being reconciled. Retry that confirmation before changing the cart.", tool_call_id)
+
     # ---------------------------------------------------------
     # 1. Validate quantity
     # ---------------------------------------------------------
-    if not _valid_quantity(new_item.quantity):
+    if not _valid_removal_quantity(new_item.quantity):
         return _failure(
-            "Quantity must be greater than zero.",
+            "Quantity to remove must be a positive whole number.",
             tool_call_id
         )
 
@@ -700,6 +811,8 @@ def remove_from_cart(
         update={
             "cart": updated_cart,
             "order_confirmation_pending": False,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
             "finished": False,
             "messages": [
                 ToolMessage(
@@ -718,10 +831,15 @@ def clear_cart(
 ):
     """Clear all items from the current cart."""
 
+    if state.get("delivery_address_checkout_fingerprint"):
+        return _failure("An order is still being reconciled. Retry that confirmation before changing the cart.", tool_call_id)
+
     return Command(
         update={
             "cart": Cart(items=[]),
             "order_confirmation_pending": False,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
             "finished": False,
             "messages": [
                 ToolMessage(
@@ -738,77 +856,75 @@ def confirm_order(
     tool_call_id: Annotated[str, InjectedToolCallId],
     state: Annotated[OrderState, InjectedState],
 ):
-    """
-    Prepare the current cart for final customer confirmation.
-
-    This tool does NOT place the order.
-    """
-
+    """Prepare a secure, address-aware order review without placing it."""
     cart = state.get("cart")
-
     if cart is None or not cart.items:
+        return _failure("Cannot confirm an empty cart. Please add items first.", tool_call_id)
 
-        return _failure(
-            "Cannot confirm an empty cart. Please add items first.",
-            tool_call_id
-        )
-
-    item_lines = []
-    total = 0.0
-
+    user_id = state.get("user_id")
     try:
+        if user_id is None:
+            raise ValueError("authentication_required")
+        normalized_address = DeliveryAddress.model_validate(
+            state.get("delivery_address") or {}
+        ).model_dump(mode="json")
+    except (ValidationError, ValueError):
+        current = state.get("delivery_address_draft") or {}
+        missing = [
+            field for field in DELIVERY_ADDRESS_LABELS
+            if not isinstance(current.get(field), str) or not current[field].strip()
+        ]
+        return Command(update={
+            "delivery_address_collection_pending": True,
+            "delivery_address_missing_fields": missing,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
+            "order_confirmation_pending": False,
+            "messages": [ToolMessage(
+                "Ask the customer to provide the missing delivery details in the secure address form. Do not place the order yet.",
+                tool_call_id=tool_call_id,
+            )],
+        })
 
-        for item in cart.items:
+    menu_items, menu_error = _fetch_menu_items_for_tenant(str(state.get("subdomain") or ""))
+    if menu_error:
+        return _failure(menu_error, tool_call_id)
+    try:
+        order_items = _build_current_order_items(cart, menu_items)
+    except (AttributeError, TypeError, ValueError) as exc:
+        return Command(update={
+            "order_confirmation_pending": False,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
+            "messages": [ToolMessage(str(exc), tool_call_id=tool_call_id)],
+        })
 
-            for unit in item.units:
-
-                if (
-                    not _valid_quantity(unit.quantity)
-                    or not _valid_price(unit.base_price)
-                ):
-                    raise ValueError(
-                        "Cart contains invalid quantity or price."
-                    )
-
-                line_total = (
-                    unit.quantity
-                    * unit.base_price
-                )
-
-                total += line_total
-
-                variation_text = ""
-
-                if unit.variation is not None:
-                    variation_text = (
-                        f" ({unit.variation.name})"
-                    )
-
-                item_lines.append(
-                    f"- {item.title}{variation_text} "
-                    f"× {unit.quantity} — ₹{line_total:g}"
-                )
-
-    except (AttributeError, TypeError, ValueError):
-
-        return _failure(
-            "Cannot confirm the order because the cart contains invalid items.",
-            tool_call_id
-        )
-
-    return Command(
-        update={
-            "order_confirmation_pending": True,
-            "messages": [
-                ToolMessage(
-                    "Order summary:\n"
-                    + "\n".join(item_lines)
-                    + f"\n\nTotal: ₹{total:g}",
-                    tool_call_id=tool_call_id,
-                )
-            ],
-        }
-    )
+    payload = {
+        "restaurant_name": state.get("restaurant_name"),
+        "subdomain": state.get("subdomain"),
+        "user_id": str(user_id),
+        "items": order_items,
+        "delivery_address": normalized_address,
+    }
+    review_fingerprint = fingerprint(payload)
+    subtotal = round(sum(item["quantity"] * item["base_price"] for item in order_items), 2)
+    return Command(update={
+        "order_confirmation_pending": True,
+        "delivery_address_collection_pending": False,
+        "delivery_address_missing_fields": [],
+        "delivery_address_review_fingerprint": review_fingerprint,
+        "delivery_address_review": {
+            "restaurant_name": state.get("restaurant_name"),
+            "subdomain": state.get("subdomain"),
+            "items": order_items,
+            "subtotal": subtotal,
+            "delivery_address": normalized_address,
+        },
+        "messages": [ToolMessage(
+            "The complete order review is ready in the secure review panel. Wait for the customer's explicit confirmation before placing the order.",
+            tool_call_id=tool_call_id,
+        )],
+    })
 
 
 @tool
@@ -931,86 +1047,76 @@ def place_order(
             }
         )
 
-    # ---------------------------------------------------------
-    # 4. Build authoritative order items
-    # ---------------------------------------------------------
-    order_items = []
-
-    try:
-
-        for cart_item in current_cart.items:
-
-            if not cart_item.item_id or not cart_item.title:
-                raise ValueError("Cart item is malformed")
-
-            for unit in cart_item.units:
-
-                if (
-                    not _valid_quantity(unit.quantity)
-                    or not _valid_price(unit.base_price)
-                ):
-                    raise ValueError(
-                        "Cart item has invalid quantity or price"
-                    )
-
-                order_items.append(
-                    {
-                        "item_id": cart_item.item_id,
-                        "title": cart_item.title,
-                        "quantity": unit.quantity,
-                        "base_price": unit.base_price,
-                        "variation": (
-                            unit.variation.model_dump()
-                            if unit.variation
-                            else None
-                        ),
-                    }
-                )
-
-    except (AttributeError, TypeError, ValueError):
-
+    if not _valid_cart_structure(current_cart):
         return _failure(
-            "Cannot place order because the cart contains invalid items.",
-            tool_call_id
+            "Cannot place the order because the cart contains invalid items. Please refresh the cart and review it again.",
+            tool_call_id,
         )
-
-    if not order_items:
-
-        return _failure(
-            "Cannot place order. Cart is empty. "
-            "Please add items to your cart first.",
-            tool_call_id
-        )
-
-    # ---------------------------------------------------------
-    # 5. Send order to menu backend
-    # ---------------------------------------------------------
-    order_url = (
-        f"{config.MENU_BACKEND_URL.rstrip('/')}/orders"
-    )
-
-    payload = {
-        "restaurant_name": state["restaurant_name"],
-        "subdomain": state["subdomain"],
-        "user_id": str(state.get("user_id") or ""),
-        "items": order_items,
-    }
 
     user_id = state.get("user_id")
     if user_id is None or not str(user_id).strip():
-        log_event(
-            logger,
-            "agent_checkout.validation_failed",
-            level=logging.WARNING,
-            reason_code="authentication_required",
-            authenticated=False,
-        )
         return _failure("An authenticated user is required before placing an order.", tool_call_id)
-    intent_fingerprint = fingerprint(payload)
-    idempotency_key = "agent-" + hashlib.sha256(
-        f"{user_id}:{state.get('orderId') or 'new'}:{intent_fingerprint}".encode("utf-8")
-    ).hexdigest()
+    try:
+        address = DeliveryAddress.model_validate(state.get("delivery_address") or {}).model_dump(mode="json")
+    except (ValidationError, ValueError):
+        return Command(update={
+            "delivery_address_collection_pending": True,
+            "order_confirmation_pending": False,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
+            "messages": [ToolMessage(
+                "Your delivery address is incomplete. Please finish it in the secure address form and review the order again.",
+                tool_call_id=tool_call_id,
+            )],
+        })
 
+    menu_items, menu_error = _fetch_menu_items_for_tenant(str(state.get("subdomain") or ""))
+    if menu_error:
+        return _failure(menu_error, tool_call_id)
+    try:
+        order_items = _build_current_order_items(current_cart, menu_items)
+    except (AttributeError, TypeError, ValueError) as exc:
+        return Command(update={
+            "order_confirmation_pending": False,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
+            "messages": [ToolMessage(str(exc), tool_call_id=tool_call_id)],
+        })
+    payload = {
+        "restaurant_name": state["restaurant_name"],
+        "subdomain": state["subdomain"],
+        "user_id": str(user_id),
+        "items": order_items,
+        "delivery_address": address,
+    }
+    intent_fingerprint = fingerprint(payload)
+    review_fingerprint = state.get("delivery_address_review_fingerprint")
+    if review_fingerprint != intent_fingerprint:
+        return Command(update={
+            "order_confirmation_pending": False,
+            "delivery_address_review": None,
+            "delivery_address_review_fingerprint": None,
+            "messages": [ToolMessage(
+                "The cart or current menu changed after your review. Please review the updated order before confirming.",
+                tool_call_id=tool_call_id,
+            )],
+        })
+
+    pending_fingerprint = state.get("delivery_address_checkout_fingerprint")
+    pending_key = state.get("delivery_address_checkout_key")
+    if pending_fingerprint and pending_fingerprint != intent_fingerprint:
+        return _failure(
+            "A previous order attempt is still being reconciled. Retry the reviewed order with the same address before changing it.",
+            tool_call_id,
+        )
+    idempotency_key = pending_key if pending_fingerprint == intent_fingerprint and pending_key else (
+        "agent-" + hashlib.sha256(
+            f"{user_id}:{state.get('orderId') or 'new'}:{intent_fingerprint}".encode("utf-8")
+        ).hexdigest()
+    )
+    order_url = f"{config.MENU_BACKEND_URL.rstrip('/')}/orders"
+
+    # The durable operation key and normalized payload are reused on retries.
     try:
         result, total_items = _place_order_with_outbox(
             payload=payload,
@@ -1034,6 +1140,15 @@ def place_order(
                 "order_status": status,
                 "order_history_persisted": True,
                 "order_confirmation_pending": False,
+                "delivery_address": None,
+                "delivery_address_draft": {},
+                "delivery_address_updated_at": None,
+                "delivery_address_collection_pending": False,
+                "delivery_address_missing_fields": [],
+                "delivery_address_review": None,
+                "delivery_address_review_fingerprint": None,
+                "delivery_address_checkout_key": None,
+                "delivery_address_checkout_fingerprint": None,
                 "finished": True,
                 "messages": [
                     ToolMessage(
@@ -1078,6 +1193,8 @@ def place_order(
     # ---------------------------------------------------------
     return Command(
         update={
+            "delivery_address_checkout_key": idempotency_key,
+            "delivery_address_checkout_fingerprint": intent_fingerprint,
             "messages": [
                 ToolMessage(
                     error_message,

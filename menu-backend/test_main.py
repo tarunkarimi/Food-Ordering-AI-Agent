@@ -1,16 +1,23 @@
 from fastapi.testclient import TestClient
 import pytest
 import main as menu_main
+import hashlib
+import json
+from pathlib import Path
 from unittest.mock import MagicMock
 from sqlalchemy.engine import make_url
 
 from main import app
+from catalog_storage import get_catalog_repository
 from order_storage import (
     IdempotencyConflict,
     OrderStorageUnavailable,
     PostgresOrderRepository,
     get_order_repository,
     normalize_database_url,
+    redact_database_url,
+    _SUPABASE_CA_CERT_PATH,
+    _validate_supabase_ca_certificate,
     request_fingerprint,
 )
 from migration_config import MENU_VERSION_TABLE, configure_migration_context
@@ -19,21 +26,37 @@ from migration_config import MENU_VERSION_TABLE, configure_migration_context
 TEST_MENU_SERVICE_KEY = "synthetic-menu-service-key-minimum-32-characters"
 
 
-def test_supabase_database_url_requires_tls():
+def test_supabase_database_url_requires_verify_full_and_pinned_ca():
     normalized = make_url(normalize_database_url(
         "postgresql://test_user:test_password@aws-0.pooler.supabase.com:5432/postgres"
     ))
 
     assert normalized.drivername == "postgresql+psycopg"
-    assert normalized.query["sslmode"] == "require"
+    assert normalized.query["sslmode"] == "verify-full"
+    assert normalized.query["sslrootcert"] == str(_SUPABASE_CA_CERT_PATH.resolve())
 
 
-def test_supabase_database_url_preserves_verify_full():
+def test_supabase_database_url_keeps_explicit_verify_full_and_pins_ca():
     normalized = make_url(normalize_database_url(
         "postgres://test_user:test_password@db.example.supabase.co/postgres?sslmode=verify-full"
     ))
 
     assert normalized.query["sslmode"] == "verify-full"
+    assert normalized.query["sslrootcert"] == str(_SUPABASE_CA_CERT_PATH.resolve())
+
+
+@pytest.mark.parametrize("sslmode", ["disable", "allow", "prefer", "require", "verify-ca"])
+def test_supabase_database_url_overrides_non_strict_ssl_modes(sslmode):
+    normalized = make_url(normalize_database_url(
+        f"postgresql://test_user:test_password@db.example.supabase.co/postgres?sslmode={sslmode}"
+    ))
+
+    assert normalized.query["sslmode"] == "verify-full"
+    assert normalized.query["sslrootcert"] == str(_SUPABASE_CA_CERT_PATH.resolve())
+
+
+def test_supabase_ca_file_is_fingerprint_validated():
+    assert _validate_supabase_ca_certificate() == _SUPABASE_CA_CERT_PATH.resolve()
 
 
 def test_local_database_url_keeps_local_ssl_defaults():
@@ -43,6 +66,17 @@ def test_local_database_url_keeps_local_ssl_defaults():
 
     assert normalized.drivername == "postgresql+psycopg"
     assert "sslmode" not in normalized.query
+    assert "sslrootcert" not in normalized.query
+
+
+def test_normalized_url_redacts_credentials_when_rendered_for_diagnostics():
+    safe = redact_database_url(
+        "postgresql://private-user:private-password@db.example.supabase.co/postgres"
+    )
+
+    assert "private-password" not in safe
+    assert "private-user" not in safe
+    assert "%5Bredacted%5D" in safe
 
 
 def test_menu_migrations_use_an_independent_version_table():
@@ -124,6 +158,28 @@ repository = MemoryOrderRepository()
 app.dependency_overrides[get_order_repository] = lambda: repository
 
 
+class MemoryCatalogRepository:
+    def health(self):
+        return True
+
+    def list_restaurants(self):
+        return [self.get_restaurant(slug) for slug in sorted(menu_main.MENUS)]
+
+    def get_restaurant(self, subdomain):
+        menu = menu_main.MENUS.get(subdomain)
+        if menu is None:
+            return None
+        return {
+            "subdomain": subdomain,
+            "restaurant_name": menu["restaurant_name"],
+            "items": menu["items"],
+            **menu.get("metadata", {}),
+        }
+
+
+app.dependency_overrides[get_catalog_repository] = MemoryCatalogRepository
+
+
 @pytest.fixture(autouse=True)
 def reset_repository(monkeypatch):
     # API tests use a deliberately synthetic key. They must not depend on a
@@ -170,6 +226,17 @@ def valid_order():
         "restaurant_name": "Test Restaurant",
         "subdomain": "test",
         "user_id": "synthetic-user-001",
+        "delivery_address": {
+            "recipient_name": "Synthetic Test Recipient",
+            "phone": "+919876543210",
+            "house_building": "12 Test House",
+            "street_locality": "Example Road",
+            "landmark": None,
+            "city": "Hyderabad",
+            "state": "Telangana",
+            "postal_code": "500001",
+            "delivery_instructions": None,
+        },
         "items": [
             {
                 "item_id": "item-001",
@@ -250,6 +317,126 @@ def test_valid_menu_request():
 
     assert response.status_code == 200
     assert response.json()["restaurant_name"] == "Test Restaurant"
+
+
+def test_restaurant_discovery_lists_configured_service_catalogs():
+    response = client.get("/restaurants")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert (body["offset"], body["limit"]) == (0, 50)
+    assert body["restaurants"] == [{
+        "subdomain": "test", "name": "Test Restaurant", "item_count": 197,
+        "available_item_count": 197, "description": None, "cuisine_types": [],
+        "address": None, "locality": None, "city": None, "state": None,
+        "country": None, "postal_code": None, "latitude": None, "longitude": None,
+        "source_url": None, "coordinate_source_url": None, "listing_type": None,
+        "average_rating": None, "delivery_estimate_minutes": None,
+        "minimum_order_value": None, "delivery_available": None,
+        "menu_price_min": min(float(item["base_price"]) for item in menu_main.MENUS["test"]["items"]),
+        "menu_price_max": max(float(item["base_price"]) for item in menu_main.MENUS["test"]["items"]),
+        "vegetarian_available": any(item.get("is_vegetarian") is True for item in menu_main.MENUS["test"]["items"]),
+        "non_vegetarian_available": any(item.get("is_vegetarian") is False for item in menu_main.MENUS["test"]["items"]),
+        "searchable_dishes": [item["title"] for item in menu_main.MENUS["test"]["items"]],
+        "searchable_menu_terms": list(dict.fromkeys(
+            str(item[field]).strip()
+            for item in menu_main.MENUS["test"]["items"]
+            for field in ("category", "ingredients")
+            if item.get(field)
+        )),
+    }]
+    assert body["facets"] == {"cities": [], "cuisines": [], "localities": []}
+
+
+def test_restaurant_details_include_real_menu_categories_and_items():
+    response = client.get("/restaurants/test")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["name"] == "Test Restaurant"
+    assert body["subdomain"] == "test"
+    assert body["item_count"] == len(body["items"]) == 197
+    assert body["available_item_count"] == 197
+    assert len(body["categories"]) == 18
+    assert body["items"][0]["title"] == "Chicken Biryani"
+    assert body["items"][0]["base_price"] == 220.0
+    assert body["items"][0]["available"] is True
+
+
+def test_restaurant_category_and_dish_search_are_scoped_to_that_restaurant():
+    filtered = client.get("/restaurants/test", params={"category":"Biryani"})
+    assert filtered.status_code == 200
+    body = filtered.json()
+    assert body["total_item_count"] == 197
+    assert body["categories"] == ["Biryani"]
+    assert body["items"] and all(item["category"] == "Biryani" for item in body["items"])
+    searched = client.get("/restaurants/test", params={"q":"Chicken Biryani"})
+    assert searched.status_code == 200
+    assert all("chicken biryani" in item["title"].casefold() or "chicken biryani" in item["description"].casefold()
+               for item in searched.json()["items"])
+    category_search = client.get("/restaurants/test", params={"q":"Indian Vegetarian Mains"})
+    assert category_search.status_code == 200
+    assert category_search.json()["items"]
+    assert all(item["category"] == "Indian Vegetarian Mains" for item in category_search.json()["items"])
+
+
+def test_unknown_restaurant_details_return_not_found():
+    response = client.get("/restaurants/not-configured")
+
+    assert response.status_code == 404
+
+
+def test_restaurant_search_filters_city_cuisine_locality_and_dish(monkeypatch):
+    original = menu_main.MENUS["test"]
+    other = {
+        "restaurant_name": "Demo Cafe",
+        "items": [{"id":"cafe-1","title":"Cardamom Tea","category":"Drinks","base_price":80,"available":True,"is_vegetarian":True}],
+        "metadata": {"cuisine_types":["Cafe"],"city":"Hyderabad","locality":"Red Hills","listing_type":"demo","average_rating":3.8,"delivery_estimate_minutes":35,"minimum_order_value":100,"delivery_available":False},
+    }
+    local = {**original, "metadata": {"cuisine_types":["Hyderabadi"],"city":"Hyderabad","locality":"Chikkadpally","listing_type":"local_fixture","average_rating":4.6,"delivery_estimate_minutes":25,"minimum_order_value":50,"delivery_available":True}}
+    monkeypatch.setitem(menu_main.MENUS, "test", local)
+    monkeypatch.setitem(menu_main.MENUS, "demo-cafe", other)
+
+    assert client.get("/restaurants", params={"city":"Hyderabad","cuisine":"Cafe","locality":"Red Hills"}).json()["total"] == 1
+    dish_match = client.get("/restaurants", params={"q":"Cardamom Tea"}).json()
+    assert [row["subdomain"] for row in dish_match["restaurants"]] == ["demo-cafe"]
+    assert client.get("/restaurants", params={"q":"Hyderabadi"}).json()["total"] == 1
+    assert client.get("/restaurants", params={"offset":1,"limit":1}).json()["total"] == 2
+    available = client.get("/restaurants", params={"delivery":"available","sort":"rating","limit":1}).json()
+    assert [row["subdomain"] for row in available["restaurants"]] == ["test"]
+    assert available["facets"] == {
+        "cities": [{"name": "Hyderabad", "count": 2}],
+        "cuisines": [{"name": "Cafe", "count": 1}, {"name": "Hyderabadi", "count": 1}],
+        "localities": [{"name": "Chikkadpally", "count": 1}, {"name": "Red Hills", "count": 1}],
+    }
+    sorted_by_eta = client.get("/restaurants", params={"sort":"delivery-time"}).json()
+    assert [row["subdomain"] for row in sorted_by_eta["restaurants"]] == ["test", "demo-cafe"]
+    assert client.get("/restaurants", params={"delivery":"unavailable"}).json()["restaurants"][0]["subdomain"] == "demo-cafe"
+    assert client.get("/restaurants", params={"diet":"vegetarian"}).json()["total"] == 2
+    assert client.get("/restaurants", params={"menu_price":"under-200"}).json()["total"] == 2
+    assert client.get("/restaurants", params={"min_rating":4.5}).json()["restaurants"][0]["subdomain"] == "test"
+
+
+def test_cities_endpoint_lists_only_configured_cities(monkeypatch):
+    monkeypatch.setitem(menu_main.MENUS["test"], "metadata", {"city":"Hyderabad","state":"Telangana","country":"India"})
+    assert client.get("/cities").json() == {"cities":[{"name":"Hyderabad","state":"Telangana","country":"India"}]}
+
+
+def test_dish_image_registry_has_unique_files_hashes_and_source_metadata():
+    repo_root = Path(__file__).resolve().parents[1]
+    manifest = json.loads((repo_root / "frontend/public/images/food/asset-registry.json").read_text(encoding="utf-8"))
+    urls = [entry["url"] for entry in manifest]
+    hashes = [entry["sha256"] for entry in manifest]
+    dish_ids = [entry["dishId"] for entry in manifest]
+    assert len(urls) == len(set(urls))
+    assert len(hashes) == len(set(hashes))
+    assert len(dish_ids) == len(set(dish_ids))
+    for entry in manifest:
+        asset_path = repo_root / "frontend/public" / entry["url"].lstrip("/")
+        assert asset_path.is_file()
+        assert hashlib.sha256(asset_path.read_bytes()).hexdigest() == entry["sha256"]
+        assert entry["source"].startswith("https://") and entry["license"] and entry["alt"]
 
 
 def test_restaurant_menu_has_a_complete_structured_catalog():
@@ -533,6 +720,14 @@ def test_empty_order():
         ).status_code
         == 422
     )
+
+
+@pytest.mark.parametrize("field,value", [("phone", "123"), ("postal_code", "000000"), ("recipient_name", "  "), ("delivery_instructions", "x" * 501)])
+def test_order_rejects_invalid_delivery_address(field, value):
+    payload = valid_order()
+    payload["delivery_address"][field] = value
+    response = client.post("/orders", json=payload, headers={"Idempotency-Key": "invalid-address-001"})
+    assert response.status_code == 422
 
 
 def test_order_lookup_and_missing_order_lookup():

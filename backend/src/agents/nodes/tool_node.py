@@ -76,6 +76,15 @@ def _apply_result(state: dict[str, Any], result: Any) -> list[Any]:
                 "order_status",
                 "order_history_persisted",
                 "order_confirmation_pending",
+                "delivery_address",
+                "delivery_address_draft",
+                "delivery_address_updated_at",
+                "delivery_address_collection_pending",
+                "delivery_address_missing_fields",
+                "delivery_address_review",
+                "delivery_address_review_fingerprint",
+                "delivery_address_checkout_key",
+                "delivery_address_checkout_fingerprint",
                 "finished",
             ):
                 if key in update:
@@ -92,6 +101,15 @@ def _apply_result(state: dict[str, Any], result: Any) -> list[Any]:
             "order_status",
             "order_history_persisted",
             "order_confirmation_pending",
+            "delivery_address",
+            "delivery_address_draft",
+            "delivery_address_updated_at",
+            "delivery_address_collection_pending",
+            "delivery_address_missing_fields",
+            "delivery_address_review",
+            "delivery_address_review_fingerprint",
+            "delivery_address_checkout_key",
+            "delivery_address_checkout_fingerprint",
             "finished",
         ):
             if key in result:
@@ -203,6 +221,15 @@ def tool_node(state, config=None):
             "order_confirmation_pending",
             False,
         ),
+        "delivery_address": working_state.get("delivery_address"),
+        "delivery_address_draft": working_state.get("delivery_address_draft"),
+        "delivery_address_updated_at": working_state.get("delivery_address_updated_at"),
+        "delivery_address_collection_pending": working_state.get("delivery_address_collection_pending", False),
+        "delivery_address_missing_fields": working_state.get("delivery_address_missing_fields", []),
+        "delivery_address_review": working_state.get("delivery_address_review"),
+        "delivery_address_review_fingerprint": working_state.get("delivery_address_review_fingerprint"),
+        "delivery_address_checkout_key": working_state.get("delivery_address_checkout_key"),
+        "delivery_address_checkout_fingerprint": working_state.get("delivery_address_checkout_fingerprint"),
         "finished": working_state.get("finished", False),
     }
 

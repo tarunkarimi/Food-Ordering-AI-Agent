@@ -2,6 +2,7 @@
 
 from src.db.models.ai_memory import UserAIMemory
 from src.db.models.cart import Cart, CartItem
+from src.db.models.customer_engagement import RestaurantFavorite, RestaurantReview
 from src.db.models.login_attempt import LoginAttempt
 from src.db.models.order_history import OrderHistory
 from src.db.models.order_operation import OrderOperation
@@ -23,6 +24,8 @@ __all__ = [
     "LoginAttempt",
     "OrderHistory",
     "OrderOperation",
+    "RestaurantFavorite",
+    "RestaurantReview",
     "User",
     "UserAIMemory",
     "UserOrderingItemStat",

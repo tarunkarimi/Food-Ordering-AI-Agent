@@ -15,6 +15,7 @@ def load_langgraph_cart(
     user_id: int,
     restaurant_name: str,
     subdomain: str,
+    for_update: bool = False,
 ) -> Cart:
     """
     Load the authenticated user's persistent cart into LangGraph format.
@@ -25,11 +26,14 @@ def load_langgraph_cart(
     silently reassigned. The caller must handle the restaurant mismatch.
     """
 
-    persistent_cart = db.scalar(
+    statement = (
         select(PersistentCart)
         .options(selectinload(PersistentCart.items))
         .where(PersistentCart.user_id == user_id)
     )
+    if for_update:
+        statement = statement.with_for_update()
+    persistent_cart = db.scalar(statement)
 
     if persistent_cart is None or not persistent_cart.items:
         return Cart(items=[])
@@ -103,6 +107,7 @@ def persist_langgraph_cart(
         select(PersistentCart)
         .options(selectinload(PersistentCart.items))
         .where(PersistentCart.user_id == user_id)
+        .with_for_update()
     )
 
     if persistent_cart is None:

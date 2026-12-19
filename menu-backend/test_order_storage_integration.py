@@ -5,18 +5,23 @@ it against a local or application database.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import ipaddress
 import os
 import re
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete
+from fastapi.testclient import TestClient
+from sqlalchemy import delete, select
 from sqlalchemy.engine import make_url
 
+from catalog_storage import PostgresCatalogRepository, get_catalog_repository
+from main import app
 from order_storage import (
     IdempotencyConflict,
     MenuOrder,
+    OrderStorageUnavailable,
     PostgresOrderRepository,
     request_fingerprint,
 )
@@ -76,6 +81,12 @@ def payload(user_id: str, *, quantity: int = 2, subdomain: str = "test"):
         "user_id": user_id,
         "subdomain": subdomain,
         "restaurant_name": "Test Restaurant",
+        "delivery_address": {
+            "recipient_name": "Synthetic E2E Recipient", "phone": "+919876543210",
+            "house_building": "12 Test House", "street_locality": "Example Road",
+            "landmark": None, "city": "Hyderabad", "state": "Telangana",
+            "postal_code": "500001", "delivery_instructions": "Synthetic instruction",
+        },
         "items": [{
             "item_id": "synthetic-item-1",
             "title": "Synthetic Item",
@@ -92,6 +103,35 @@ def payload(user_id: str, *, quantity: int = 2, subdomain: str = "test"):
     }
 
 
+def test_restaurant_discovery_reads_and_paginates_postgres_catalog(order_context):
+    catalog = PostgresCatalogRepository()
+    rows = [row for row in catalog.list_restaurants() if row.get("is_active", True)]
+    previous_override = app.dependency_overrides.get(get_catalog_repository)
+    app.dependency_overrides[get_catalog_repository] = lambda: catalog
+    try:
+        client = TestClient(app)
+        first_page = client.get("/restaurants", params={"limit": 1})
+        assert first_page.status_code == 200
+        first_body = first_page.json()
+        assert first_body["total"] == len(rows)
+        assert first_body["offset"] == 0
+        assert first_body["limit"] == 1
+        assert len(first_body["restaurants"]) == min(len(rows), 1)
+        if rows:
+            assert first_body["restaurants"][0]["subdomain"] == rows[0]["subdomain"]
+        if len(rows) > 1:
+            second_page = client.get("/restaurants", params={"offset": 1, "limit": 1})
+            assert second_page.status_code == 200
+            assert second_page.json()["restaurants"][0]["subdomain"] == rows[1]["subdomain"]
+            assert second_page.json()["total"] == len(rows)
+    finally:
+        if previous_override is None:
+            app.dependency_overrides.pop(get_catalog_repository, None)
+        else:
+            app.dependency_overrides[get_catalog_repository] = previous_override
+        catalog.engine.dispose()
+
+
 def test_order_survives_fresh_repository_and_cancel_is_durable(order_context):
     first, user_id = order_context
     created, replayed = first.create_order(payload(user_id))
@@ -101,6 +141,10 @@ def test_order_survives_fresh_repository_and_cancel_is_durable(order_context):
     assert second.get_order(
         created["order_id"], user_id=user_id, subdomain="test"
     ) == created
+    with second.sessions() as session:
+        stored_order = session.scalar(select(MenuOrder).where(MenuOrder.id == created["order_id"]))
+        assert stored_order is not None
+        assert json.loads(stored_order.delivery_address_json)["postal_code"] == "500001"
 
     cancelled = second.cancel_order(
         created["order_id"], user_id=user_id, subdomain="test"
@@ -113,6 +157,25 @@ def test_order_survives_fresh_repository_and_cancel_is_durable(order_context):
         created["order_id"], user_id=user_id, subdomain="test"
     )["status"] == "cancelled"
     second.engine.dispose()
+
+
+def test_failed_order_insert_rolls_back_the_entire_transaction(order_context):
+    repository, user_id = order_context
+    invalid_order = payload(user_id, quantity=0)
+
+    with pytest.raises(OrderStorageUnavailable):
+        repository.create_order(invalid_order)
+
+    assert repository.get_idempotent_order(
+        user_id=user_id,
+        subdomain=invalid_order["subdomain"],
+        idempotency_key=invalid_order["idempotency_key"],
+        fingerprint=invalid_order["request_fingerprint"],
+    ) is None
+    with repository.sessions() as session:
+        assert session.scalar(
+            select(MenuOrder).where(MenuOrder.user_id == user_id)
+        ) is None
 
 
 def test_idempotency_replay_conflict_user_and_tenant_isolation(order_context):

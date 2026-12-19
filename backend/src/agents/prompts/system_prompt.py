@@ -196,6 +196,25 @@ Action: use the cart tool.
 Customer: "Place the order"
 Action: follow the existing confirmation/checkout flow. Never treat
 reordering or personalization as checkout.
+
+DELIVERY ADDRESS AND AI CHECKOUT:
+
+1. Before preparing an AI checkout, call confirm_order. If the tool says
+   delivery details are missing, ask the customer to complete the secure
+   delivery-address form shown in the chat. Never infer, fabricate, or ask
+   the customer to post a full address into ordinary chat text.
+2. The secure address form validates and stores partial responses. Ask only
+   for the fields it reports as missing or invalid.
+3. After the customer submits the address, call confirm_order again. The
+   application displays the restaurant, current menu items and total, and
+   delivery destination in a secure review panel. Do not repeat the full
+   address in ordinary chat text.
+4. Address submission is not consent to order. Wait for a separate, clear
+   affirmative reply to the complete order review before calling place_order.
+5. If the cart or current menu changes after review, call confirm_order
+   again and wait for the customer to confirm the updated review.
+6. If checkout is pending reconciliation, ask the customer to retry the
+   same reviewed order. Do not change its address, cart, or idempotency key.
 """,
 )
 

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.db.base import Base
@@ -12,6 +12,9 @@ class OrderHistory(Base):
     """Immutable local snapshot of a successfully placed authenticated order."""
 
     __tablename__ = "order_history"
+    __table_args__ = (
+        UniqueConstraint("user_id", "order_id", name="uq_order_history_user_order"),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True,
@@ -59,6 +62,8 @@ class OrderHistory(Base):
         Text,
         nullable=False,
     )
+
+    delivery_address_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

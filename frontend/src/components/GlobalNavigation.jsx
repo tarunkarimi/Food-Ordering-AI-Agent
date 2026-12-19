@@ -2,10 +2,12 @@ import { useEffect, useRef } from "react";
 import {
   Bot,
   ClipboardList,
+  Heart,
   Home,
   LogOut,
   ShoppingBag,
   ShoppingCart,
+  Store,
   Utensils,
   UserRound,
 } from "lucide-react";
@@ -13,6 +15,8 @@ import AppLink from "./AppLink";
 
 const links = [
   { to: "/", label: "Home", icon: Home },
+  { to: "/restaurants", label: "Restaurants", icon: Store },
+  { to: "/favorites", label: "Favorites", icon: Heart },
   { to: "/menu", label: "Explore", icon: Utensils },
   { to: "/assistant", label: "FoodAI", icon: Bot },
   { to: "/orders", label: "My Orders", icon: ClipboardList },
@@ -23,6 +27,7 @@ function isActive(path, to) {
   if (to === "/") return path === "/";
   if (to === "/orders") return path === "/orders" || path.startsWith("/orders/");
   if (to === "/menu") return path === "/menu" || path.startsWith("/menu/");
+  if (to === "/restaurants") return path === "/restaurants" || path.startsWith("/restaurants/");
   return path === to;
 }
 
@@ -97,6 +102,7 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
       <nav className="mobile-nav" aria-label="Mobile navigation">
         {[
           ...links.slice(0, 3),
+          links[3],
           { to: "/cart", label: "Cart", icon: ShoppingBag },
           { to: "/profile", label: "Profile", icon: UserRound },
         ].map(({ to, label, icon: Icon }) => (

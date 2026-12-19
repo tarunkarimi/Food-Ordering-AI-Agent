@@ -3,6 +3,7 @@ from unittest.mock import patch
 import sys
 import requests
 import pytest
+import json
 from sqlalchemy import delete
 
 from fastapi.testclient import TestClient
@@ -54,6 +55,23 @@ def fake_menu(*args, **kwargs):
     )
 
 
+TEST_DELIVERY_ADDRESS = {
+    "recipient_name": "Synthetic E2E Recipient",
+    "phone": "9876543210",
+    "house_building": "12 Test House",
+    "street_locality": "Example Road",
+    "landmark": None,
+    "city": "Hyderabad",
+    "state": "Telangana",
+    "postal_code": "500001",
+    "delivery_instructions": "Leave at the test reception.",
+}
+
+
+def checkout_payload(*, confirm: bool = True):
+    return {"confirm": confirm, "delivery_address": dict(TEST_DELIVERY_ADDRESS)}
+
+
 def checkout_headers(token: str, key: str | None = None):
     return {
         "Authorization": f"Bearer {token}",
@@ -95,7 +113,7 @@ def test_successful_checkout_clears_persistent_cart(
     response = client.post(
         "/api/cart/checkout",
         headers=checkout_headers(token),
-        json={"confirm": True},
+        json=checkout_payload(),
     )
 
     assert response.status_code == 200
@@ -112,6 +130,12 @@ def test_successful_checkout_clears_persistent_cart(
 
     assert cart_response.status_code == 200
     assert cart_response.json()["items"] == []
+    detail = client.get(
+        f"/api/orders/{order_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert detail.status_code == 200
+    assert detail.json()["delivery_address"] == TEST_DELIVERY_ADDRESS | {"phone": "+919876543210"}
 
     with SessionLocal() as db:
         history = (
@@ -126,6 +150,8 @@ def test_successful_checkout_clears_persistent_cart(
         assert history.status == "confirmed"
         assert history.total_items == 2
         assert float(history.subtotal) == 560.0
+    assert json.loads(history.delivery_address_json) == TEST_DELIVERY_ADDRESS | {"phone": "+919876543210"}
+    assert mock_post.call_args.kwargs["json"]["delivery_address"] == TEST_DELIVERY_ADDRESS | {"phone": "+919876543210"}
 
 
 @patch("src.api.routes.cart._fetch_menu_items", side_effect=fake_menu)
@@ -159,7 +185,7 @@ def test_failed_checkout_preserves_persistent_cart(
     response = client.post(
         "/api/cart/checkout",
         headers=checkout_headers(token),
-        json={"confirm": True},
+        json=checkout_payload(),
     )
 
     assert response.status_code == 502
@@ -176,10 +202,40 @@ def test_failed_checkout_preserves_persistent_cart(
 def test_checkout_requires_authentication():
     response = client.post(
         "/api/cart/checkout",
-        json={"confirm": True},
+        json=checkout_payload(),
     )
 
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize("field,value", [("phone", "12345"), ("postal_code", "000000"), ("recipient_name", "  "), ("delivery_instructions", "x" * 501)])
+def test_checkout_rejects_invalid_delivery_address(field, value):
+    _, token = signup_and_login()
+    payload = checkout_payload()
+    payload["delivery_address"][field] = value
+    response = client.post("/api/cart/checkout", headers=checkout_headers(token), json=payload)
+    assert response.status_code == 422
+
+
+@patch("src.api.routes.cart._fetch_menu_items", side_effect=fake_menu)
+@patch("src.api.routes.cart.requests.post")
+def test_completed_checkout_key_rejects_changed_delivery_address(mock_post, _mock_menu):
+    _, token = signup_and_login()
+    client.post("/api/cart/items", headers={"Authorization": f"Bearer {token}"}, json={
+        "restaurant_name": "Test Restaurant", "subdomain": "test", "item_id": "item-001",
+        "title": "Chicken Biryani", "quantity": 1, "variation_id": "regular",
+    })
+    mock_post.return_value.status_code = 201
+    mock_post.return_value.json.return_value = {"order_id": f"ORD-{uuid4().hex}", "status": "confirmed", "subtotal": 220.0}
+    mock_post.return_value.raise_for_status.return_value = None
+    headers = checkout_headers(token)
+    first_payload = checkout_payload()
+    assert client.post("/api/cart/checkout", headers=headers, json=first_payload).status_code == 200
+    changed = checkout_payload()
+    changed["delivery_address"] = {**TEST_DELIVERY_ADDRESS, "city": "Secunderabad"}
+    replay = client.post("/api/cart/checkout", headers=headers, json=changed)
+    assert replay.status_code == 409
+    assert mock_post.call_count == 1
 
 
 @patch("src.api.routes.cart._fetch_menu_items", side_effect=fake_menu)
@@ -189,7 +245,7 @@ def test_checkout_rejects_invalid_confirmation(mock_menu):
     response = client.post(
         "/api/cart/checkout",
         headers={"Authorization": f"Bearer {token}"},
-        json={"confirm": False},
+        json=checkout_payload(confirm=False),
     )
 
     assert response.status_code == 400
@@ -260,7 +316,7 @@ def test_checkout_revalidates_current_menu_price(
     response = client.post(
         "/api/cart/checkout",
         headers=checkout_headers(token),
-        json={"confirm": True},
+        json=checkout_payload(),
     )
 
     assert response.status_code == 409
@@ -294,8 +350,8 @@ def test_checkout_retry_after_lost_response_reuses_key_and_order(mock_post, _moc
 
     mock_post.side_effect = accepted_then_timeout
     headers = checkout_headers(token, key)
-    first = client.post("/api/cart/checkout", headers=headers, json={"confirm": True})
-    retry = client.post("/api/cart/checkout", headers=headers, json={"confirm": True})
+    first = client.post("/api/cart/checkout", headers=headers, json=checkout_payload())
+    retry = client.post("/api/cart/checkout", headers=headers, json=checkout_payload())
 
     assert first.status_code == 503
     assert retry.status_code == 200
@@ -341,7 +397,7 @@ def test_malformed_upstream_response_stays_retryable_with_same_key(mock_post, _m
     ]
     headers = checkout_headers(token, key)
 
-    first = client.post("/api/cart/checkout", headers=headers, json={"confirm": True})
+    first = client.post("/api/cart/checkout", headers=headers, json=checkout_payload())
     with SessionLocal() as db:
         operation = db.query(OrderOperation).filter(
             OrderOperation.user_id == user_id,
@@ -350,7 +406,7 @@ def test_malformed_upstream_response_stays_retryable_with_same_key(mock_post, _m
         assert operation.status == "pending"
         assert operation.upstream_order_id is None
 
-    retry = client.post("/api/cart/checkout", headers=headers, json={"confirm": True})
+    retry = client.post("/api/cart/checkout", headers=headers, json=checkout_payload())
 
     assert first.status_code == 502
     assert retry.status_code == 200
@@ -385,8 +441,8 @@ def test_checkout_recovers_local_history_without_reposting_confirmed_order(mock_
         side_effect=[RuntimeError("synthetic local persistence failure"), real_create_history],
     ):
         headers = checkout_headers(token, key)
-        first = client.post("/api/cart/checkout", headers=headers, json={"confirm": True})
-        retry = client.post("/api/cart/checkout", headers=headers, json={"confirm": True})
+        first = client.post("/api/cart/checkout", headers=headers, json=checkout_payload())
+        retry = client.post("/api/cart/checkout", headers=headers, json=checkout_payload())
 
     assert first.status_code == 503
     assert retry.status_code == 200

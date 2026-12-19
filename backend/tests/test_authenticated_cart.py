@@ -2,6 +2,8 @@
 
 from uuid import uuid4
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -181,6 +183,68 @@ def test_same_item_and_variation_merges_quantity(mock_menu):
     assert body["items"][0]["quantity"] == 5
     assert body["items"][0]["unit_price"] == 220.0
     assert body["total"] == 1100.0
+
+
+@patch("src.api.routes.cart._fetch_menu_items", side_effect=fake_menu)
+def test_persistent_cart_enforces_99_unit_limit_without_changing_saved_line(mock_menu):
+    _, token = signup_and_login()
+    headers = auth_headers(token)
+
+    maximum = client.post(
+        "/api/cart/items",
+        json=cart_item_payload(quantity=99, variation_id="regular"),
+        headers=headers,
+    )
+    assert maximum.status_code == 200
+    assert maximum.json()["items"][0]["quantity"] == 99
+
+    too_large = client.post(
+        "/api/cart/items",
+        json=cart_item_payload(quantity=100, variation_id="regular"),
+        headers=headers,
+    )
+    assert too_large.status_code == 422
+
+    accumulated_over_limit = client.post(
+        "/api/cart/items",
+        json=cart_item_payload(quantity=1, variation_id="regular"),
+        headers=headers,
+    )
+    assert accumulated_over_limit.status_code == 409
+
+    saved = client.get("/api/cart", headers=headers)
+    assert saved.status_code == 200
+    assert saved.json()["items"][0]["quantity"] == 99
+
+
+@patch("src.api.routes.cart._fetch_menu_items", side_effect=fake_menu)
+def test_concurrent_additions_serialize_at_the_line_quantity_limit(mock_menu):
+    _, token = signup_and_login()
+    headers = auth_headers(token)
+    initial = client.post(
+        "/api/cart/items",
+        json=cart_item_payload(quantity=98, variation_id="regular"),
+        headers=headers,
+    )
+    assert initial.status_code == 200
+
+    start = Barrier(2)
+
+    def add_one():
+        start.wait(timeout=5)
+        return client.post(
+            "/api/cart/items",
+            json=cart_item_payload(quantity=1, variation_id="regular"),
+            headers=headers,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(lambda _index: add_one(), range(2)))
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    saved = client.get("/api/cart", headers=headers)
+    assert saved.status_code == 200
+    assert saved.json()["items"][0]["quantity"] == 99
 
 
 @patch("src.api.routes.cart._fetch_menu_items", side_effect=fake_menu)

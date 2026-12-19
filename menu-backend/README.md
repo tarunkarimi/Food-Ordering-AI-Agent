@@ -39,3 +39,21 @@ production database.
 The in-memory API tests use an explicit synthetic service key and isolated
 repository. PostgreSQL persistence tests are CI-only and require a separately
 designated disposable test database.
+
+## Restaurant discovery
+
+`GET /restaurants` returns active catalog entries with offset pagination
+(`offset`, `limit`; maximum limit 100). Search (`q`) covers restaurant names,
+location text, cuisine, dish titles, menu categories, descriptions, and
+available ingredient text. Filters can be combined with `city`, `cuisine`,
+`locality`, `delivery=available|unavailable`, `diet=vegetarian|non-vegetarian`,
+`menu_price=under-200|200-400|over-400`, and `min_rating` (0–5). Menu price
+filters match restaurants with at least one currently available item in the
+selected base-price band; diet filters include only explicitly classified,
+available menu items.
+
+Sorting accepts `name`, `rating`, `delivery-time`, or `minimum-order`. Missing
+ratings and delivery metadata sort after known values and remain null in the
+response rather than being inferred. The response includes catalog-wide city,
+cuisine, and locality facets with real listing counts, along with available
+menu price bounds and explicit vegetarian/non-vegetarian availability.

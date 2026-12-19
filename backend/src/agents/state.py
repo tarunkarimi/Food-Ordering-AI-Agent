@@ -35,6 +35,15 @@ class OrderState(TypedDict, total=False):
     order_status: Optional[str]
     order_history_persisted: bool
     order_confirmation_pending: bool
+    delivery_address: Optional[dict]
+    delivery_address_draft: Optional[dict]
+    delivery_address_updated_at: Optional[str]
+    delivery_address_collection_pending: bool
+    delivery_address_missing_fields: Optional[List[str]]
+    delivery_address_review: Optional[dict]
+    delivery_address_review_fingerprint: Optional[str]
+    delivery_address_checkout_key: Optional[str]
+    delivery_address_checkout_fingerprint: Optional[str]
     restaurant_name: str
     subdomain: str
     finished: bool

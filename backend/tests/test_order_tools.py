@@ -2,15 +2,55 @@ from unittest.mock import Mock, patch
 
 import requests
 from langchain_core.messages import HumanMessage
+import pytest
 
 from tests.test_cart_tools import make_cart, make_state, run_tool
+from src.services.order_operations import fingerprint
+
+
+ADDRESS = {
+    "recipient_name": "Synthetic Customer",
+    "phone": "+919876543210",
+    "house_building": "10 Test Road",
+    "street_locality": "Synthetic Locality",
+    "city": "Hyderabad",
+    "state": "Telangana",
+    "postal_code": "500001",
+}
+
+
+@pytest.fixture(autouse=True)
+def current_menu(monkeypatch):
+    monkeypatch.setattr(
+        "src.agents.tools.cart._fetch_menu_items_for_tenant",
+        lambda _subdomain: ([{
+            "id": "item-001",
+            "title": "Chicken Biryani",
+            "base_price": 220.0,
+            "variations": [],
+        }], None),
+    )
 
 
 def confirmed_state():
     state = make_state(make_cart())
     state["user_id"] = 123
     state["order_confirmation_pending"] = True
+    state["delivery_address"] = ADDRESS
     state["messages"] = [HumanMessage(content="yes")]
+    state["delivery_address_review_fingerprint"] = fingerprint({
+        "restaurant_name": "Test Restaurant",
+        "subdomain": "test",
+        "user_id": "123",
+        "items": [{
+            "item_id": "item-001",
+            "title": "Chicken Biryani",
+            "quantity": 2,
+            "base_price": 220.0,
+            "variation": None,
+        }],
+        "delivery_address": ADDRESS | {"landmark": None, "delivery_instructions": None},
+    })
     return state
 
 

@@ -14,6 +14,11 @@ def serialize_order_history(order: OrderHistory) -> dict[str, Any]:
     except (TypeError, ValueError):
         items = []
 
+    try:
+        delivery_address = json.loads(order.delivery_address_json) if order.delivery_address_json else None
+    except (TypeError, ValueError):
+        delivery_address = None
+
     return {
         "id": order.id,
         "order_id": order.order_id,
@@ -23,6 +28,7 @@ def serialize_order_history(order: OrderHistory) -> dict[str, Any]:
         "subtotal": float(order.subtotal),
         "total_items": order.total_items,
         "items": items,
+        "delivery_address": delivery_address,
         "created_at": (
             order.created_at.isoformat()
             if order.created_at is not None

@@ -2,8 +2,10 @@
 
 from decimal import Decimal
 
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
 
+from src.agents.tools.cart import MAX_CART_LINE_QUANTITY
 from src.db.models import Cart
 from src.repositories.cart_repository import (
     add_cart_item,
@@ -74,12 +76,34 @@ def add_item(
     variation_price: float | None,
 ) -> Cart:
     """Add an item to the user's persistent cart."""
-    cart = get_or_create_cart(
-        db,
-        user_id=user_id,
-        restaurant_name=restaurant_name,
-        subdomain=subdomain,
+    if type(quantity) is not int or not 1 <= quantity <= MAX_CART_LINE_QUANTITY:
+        raise ValueError(
+            f"Quantity must be between 1 and {MAX_CART_LINE_QUANTITY}."
+        )
+
+    # Lock the owning cart row so concurrent additions serialize before
+    # checking the accumulated per-line quantity.
+    cart = db.scalar(
+        select(Cart)
+        .options(selectinload(Cart.items))
+        .where(Cart.user_id == user_id)
+        .with_for_update()
     )
+    if cart is None:
+        cart = create_cart(
+            db,
+            user_id=user_id,
+            restaurant_name=restaurant_name,
+            subdomain=subdomain,
+        )
+    elif cart.restaurant_name != restaurant_name or cart.subdomain != subdomain:
+        if cart.items:
+            raise ValueError(
+                "Your cart belongs to another restaurant. "
+                "Please clear the existing cart before switching restaurants."
+            )
+        cart.restaurant_name = restaurant_name
+        cart.subdomain = subdomain
 
     existing = get_cart_item(
         cart,
@@ -100,7 +124,12 @@ def add_item(
             variation_price=variation_price,
         )
     else:
-        existing.quantity += quantity
+        updated_quantity = existing.quantity + quantity
+        if updated_quantity > MAX_CART_LINE_QUANTITY:
+            raise ValueError(
+                f"A cart line cannot exceed {MAX_CART_LINE_QUANTITY} units."
+            )
+        existing.quantity = updated_quantity
         existing.title = title
         existing.unit_price = unit_price
         existing.variation_name = variation_name
@@ -123,6 +152,11 @@ def update_item(
     variation_price: float | None,
 ) -> Cart:
     """Update an existing persistent cart item."""
+    if type(quantity) is not int or not 1 <= quantity <= MAX_CART_LINE_QUANTITY:
+        raise ValueError(
+            f"Quantity must be between 1 and {MAX_CART_LINE_QUANTITY}."
+        )
+
     cart = get_cart(db, user_id=user_id)
 
     if cart is None:

@@ -213,12 +213,33 @@ def test_chat_confirmation_survives_turns_and_retries_checkout_safely(monkeypatc
     monkeypatch.setattr(chatbot_node, "_capture_persistent_ai_memory", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chatbot_node, "build_ai_memory_context", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(
+        "src.agents.tools.cart._fetch_menu_items_for_tenant",
+        lambda _subdomain: ([{
+            "id": "chicken-65",
+            "title": "Chicken 65",
+            "base_price": 200.0,
+            "variations": [{"id": "regular", "name": "Regular", "price": "200"}],
+            "is_available": True,
+        }], None),
+    )
+    monkeypatch.setattr(
         "src.agents.tools.cart._place_order_with_outbox",
         create_order_with_retry,
     )
 
     service = ChatAgentService(agent=chatbot_agent_builder())
     graph_config = {"configurable": {"thread_id": "user:77:session:checkout-flow"}}
+    service.update_state(graph_config, {
+        "delivery_address": {
+            "recipient_name": "Synthetic Customer",
+            "phone": "+919876543210",
+            "house_building": "10 Test Road",
+            "street_locality": "Synthetic Locality",
+            "city": "Hyderabad",
+            "state": "Telangana",
+            "postal_code": "500001",
+        },
+    })
 
     summary_events = list(
         service.stream_response(
@@ -275,4 +296,15 @@ def test_chat_confirmation_survives_turns_and_retries_checkout_safely(monkeypatc
                 "variation": {"id": "regular", "name": "Regular", "price": "200"},
             }
         ],
+        "delivery_address": {
+            "recipient_name": "Synthetic Customer",
+            "phone": "+919876543210",
+            "house_building": "10 Test Road",
+            "street_locality": "Synthetic Locality",
+            "landmark": None,
+            "city": "Hyderabad",
+            "state": "Telangana",
+            "postal_code": "500001",
+            "delivery_instructions": None,
+        },
     }

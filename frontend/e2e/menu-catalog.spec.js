@@ -17,6 +17,7 @@ const MENU = CATEGORIES.map((category, index) => ({
   is_vegetarian: ![2, 5, 7, 12].includes(index),
   is_spicy: [1, 2, 3, 5, 6, 7, 9, 12].includes(index),
   tags: index === 0 || index === 7 ? ["POPULAR"] : [],
+  image_url: index === 0 ? "/images/food/unavailable-catalog-fixture.jpg" : null,
   available: true,
 }));
 
@@ -82,9 +83,9 @@ test("expanded menu is organized, searchable, filterable and keeps cross-categor
   await expect(page.locator(".catalog-result-label")).toHaveText("18 dishes");
   for (const category of CATEGORIES) await expect(page.getByRole("heading", { name: category, exact: true })).toBeVisible();
   await expect(page.locator(".menu-category-section")).toHaveCount(18);
-  const photos = page.locator(".catalog-grid .food-photo img");
-  await photos.evaluateAll((images) => images.forEach((image) => { image.loading = "eager"; }));
-  await expect.poll(() => photos.evaluateAll((images, expectedCount) => images.length === expectedCount && images.every((image) => image.complete && image.naturalWidth > 0 && new URL(image.src).pathname.startsWith("/images/food/")), MENU.length)).toBe(true);
+  await expect(page.locator(".catalog-grid .food-photo")).toHaveCount(MENU.length);
+  await expect(page.locator(".food-photo-unavailable-label")).toHaveCount(MENU.length);
+  await expect(page.getByRole("img", { name: "Tomato Soup photo unavailable" })).toBeVisible();
 
   await page.getByRole("button", { name: "Vegetarian", exact: true }).click();
   await expect(page.locator(".catalog-result-label")).toHaveText("14 dishes");

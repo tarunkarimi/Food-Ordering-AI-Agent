@@ -18,6 +18,10 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
   const state = {
     cart: new Map(),
     orders: [],
+    failNextCheckout: false,
+    delayNextCheckout: false,
+    checkoutKeys: [],
+    expectedCheckoutResourceFailures: 0,
     preferences: { cuisine_preference: "South Indian", dietary_preference: "vegetarian" },
     requests: [],
     unexpected: [],
@@ -25,7 +29,14 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   page.on("console", (message) => {
-    if (message.type() === "error") pageErrors.push(message.text());
+    if (message.type() === "error") {
+      const text = message.text();
+      if (state.expectedCheckoutResourceFailures > 0 && text.includes("503 (Service Unavailable)")) {
+        state.expectedCheckoutResourceFailures -= 1;
+        return;
+      }
+      pageErrors.push(text);
+    }
   });
 
   await page.addInitScript(({ user, token }) => {
@@ -51,6 +62,10 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
     if (path === "/menu-api/" && method === "GET") {
       expect(url.searchParams.get("subdomain")).toBe("test");
       await route.fulfill({ json: { restaurant_name: "Route Test Kitchen", subdomain: "test", items: MENU } });
+      return;
+    }
+    if (path === "/menu-api/restaurants" && method === "GET") {
+      await route.fulfill({ json: { restaurants: [], total: 0, offset: 0, limit: 100, facets: { cities: [], cuisines: [], localities: [] } } });
       return;
     }
     if (path === "/api/chats/state" && method === "GET") {
@@ -94,6 +109,16 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
       const body = request.postDataJSON();
       expect(body.confirm).toBe(true);
       expect(request.headers()["idempotency-key"]).toBeTruthy();
+      state.checkoutKeys.push(request.headers()["idempotency-key"]);
+      if (state.failNextCheckout) {
+        state.failNextCheckout = false;
+        await route.fulfill({ status: 503, json: { detail: "Ordering service unavailable" } });
+        return;
+      }
+      if (state.delayNextCheckout) {
+        state.delayNextCheckout = false;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
       const lines = [...state.cart.values()];
       if (!lines.length) {
         await route.fulfill({ status: 400, json: { detail: "Cart is empty." } });
@@ -203,8 +228,27 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
   await page.getByRole("button", { name: "Continue to checkout" }).click();
   await expect(page).toHaveURL(/\/checkout$/);
   await expect(page.getByText("No online payment is collected here")).toBeVisible();
+  await page.getByLabel("Recipient name").fill("Synthetic Route Recipient");
+  await page.getByLabel("Mobile number").fill("9876543210");
+  await page.getByLabel("House / building").fill("1 Test House");
+  await page.getByLabel("Street / locality").fill("Test Road");
+  await page.getByLabel("City").fill("Hyderabad");
+  await page.getByLabel("State").fill("Telangana");
+  await page.getByLabel("PIN code").fill("500001");
+  state.failNextCheckout = true;
+  state.expectedCheckoutResourceFailures += 1;
   await page.getByRole("button", { name: "Place order" }).click();
+  await expect(page.getByRole("alert")).toContainText("Your cart is saved; retry checkout safely.");
+  await expect(page.locator(".checkout-line").filter({ hasText: "Route Test Dumplings" })).toBeVisible();
+  expect(state.cart.size).toBeGreaterThan(0);
+  state.delayNextCheckout = true;
+  await page.getByRole("button", { name: "Place order" }).click();
+  const placeOrderButton = page.getByRole("button", { name: "Placing order..." });
+  await expect(placeOrderButton).toBeDisabled();
+  await placeOrderButton.evaluate((button) => button.click());
   await expect(page).toHaveURL(/\/orders\/SYNTHETIC-ROUTE-ORDER-001$/);
+  expect(state.checkoutKeys).toHaveLength(2);
+  expect(state.checkoutKeys[0]).toBe(state.checkoutKeys[1]);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Thank you for your order." })).toBeVisible();
 

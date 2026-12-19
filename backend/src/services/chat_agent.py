@@ -3,8 +3,9 @@
 import json
 import logging
 import re
+import threading
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -61,8 +62,71 @@ def _content_to_text(content: Any) -> str:
 class ChatAgentService:
     """Owns construction and execution of the chat-agent graph."""
 
+    DELIVERY_ADDRESS_TTL = timedelta(minutes=30)
+
     def __init__(self, agent: Any | None = None) -> None:
         self.agent = agent or chatbot_agent_builder()
+        self._address_expiry_lock = threading.Lock()
+        self._address_expiry_timers: dict[str, tuple[object, threading.Timer]] = {}
+
+    def _expire_delivery_address(self, thread_id: str, config: dict[str, Any], timestamp: str, token: object) -> None:
+        with self._address_expiry_lock:
+            current = self._address_expiry_timers.get(thread_id)
+            if current is None or current[0] is not token:
+                return
+            self._address_expiry_timers.pop(thread_id, None)
+        try:
+            snapshot = self.agent.get_state(config)
+            values = getattr(snapshot, "values", None)
+            if not isinstance(values, dict) or values.get("delivery_address_updated_at") != timestamp:
+                return
+            if values.get("delivery_address_checkout_fingerprint"):
+                # A pending durable checkout must remain retryable until reconciled.
+                return
+            self.agent.update_state(config, {
+                "delivery_address": None,
+                "delivery_address_draft": {},
+                "delivery_address_updated_at": None,
+                "delivery_address_collection_pending": False,
+                "delivery_address_missing_fields": [],
+                "delivery_address_review": None,
+                "delivery_address_review_fingerprint": None,
+                "delivery_address_checkout_key": None,
+                "delivery_address_checkout_fingerprint": None,
+                "order_confirmation_pending": False,
+            })
+        except Exception as exc:
+            log_event(
+                logger,
+                "chat.delivery_address_expiry_failed",
+                level=logging.WARNING,
+                error_type=type(exc).__name__,
+            )
+
+    def _update_delivery_address_expiry(self, config: dict[str, Any], timestamp: Any) -> None:
+        configurable = config.get("configurable") or {}
+        thread_id = configurable.get("thread_id")
+        if not isinstance(thread_id, str) or not thread_id:
+            return
+        with self._address_expiry_lock:
+            previous = self._address_expiry_timers.pop(thread_id, None)
+            if previous is not None:
+                previous[1].cancel()
+            if not isinstance(timestamp, str):
+                return
+            try:
+                updated = datetime.fromisoformat(timestamp)
+                if updated.tzinfo is None:
+                    updated = updated.replace(tzinfo=timezone.utc)
+            except ValueError:
+                delay = 0
+            else:
+                delay = max(0.0, (updated + self.DELIVERY_ADDRESS_TTL - datetime.now(timezone.utc)).total_seconds())
+            token = object()
+            timer = threading.Timer(delay, self._expire_delivery_address, args=(thread_id, config, timestamp, token))
+            timer.daemon = True
+            self._address_expiry_timers[thread_id] = (token, timer)
+            timer.start()
 
     def get_state(self, config: dict[str, Any]) -> Any:
         """Return the current graph state."""
@@ -74,7 +138,10 @@ class ChatAgentService:
         values: dict[str, Any],
     ) -> Any:
         """Update graph state through the agent boundary."""
-        return self.agent.update_state(config, values)
+        result = self.agent.update_state(config, values)
+        if "delivery_address_updated_at" in values:
+            self._update_delivery_address_expiry(config, values.get("delivery_address_updated_at"))
+        return result
 
     def stream_response(
         self,
@@ -121,6 +188,8 @@ class ChatAgentService:
         checkout_attempted = False
         checkout_confirmed = False
         checkout_outcome_sent = False
+        address_request_signatures: set[str] = set()
+        address_review_signatures: set[str] = set()
         tool_names: dict[str, str] = {}
         seen_tool_call_ids: set[str] = set()
 
@@ -144,6 +213,26 @@ class ChatAgentService:
                     and update.get("order_status") == "confirmed"
                     and update.get("order_history_persisted") is True
                 )
+
+                if update.get("delivery_address_collection_pending") is True:
+                    missing = update.get("delivery_address_missing_fields") or []
+                    signature = ",".join(str(field) for field in missing)
+                    if signature not in address_request_signatures:
+                        address_request_signatures.add(signature)
+                        yield f"data: {json.dumps({
+                            'type': 'delivery_address_request',
+                            'missing_fields': missing,
+                        })}\n\n"
+
+                review = update.get("delivery_address_review")
+                review_signature = update.get("delivery_address_review_fingerprint")
+                if isinstance(review, dict) and isinstance(review_signature, str):
+                    if review_signature not in address_review_signatures:
+                        address_review_signatures.add(review_signature)
+                        yield f"data: {json.dumps({
+                            'type': 'delivery_address_review',
+                            'review': review,
+                        })}\n\n"
 
                 current_turn_start = 0
                 for index in range(len(messages) - 1, -1, -1):
@@ -190,6 +279,10 @@ class ChatAgentService:
                                 f"Order {order_id} is confirmed and saved in My Orders."
                             )
                             log_event(logger, "chat.checkout.confirmed", authenticated=True)
+                            yield f"data: {json.dumps({
+                                'type': 'checkout_success',
+                                'order_id': order_id,
+                            })}\n\n"
                         else:
                             customer_message = content or (
                                 "I could not confirm the order. Your cart is still saved. "

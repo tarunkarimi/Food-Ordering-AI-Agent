@@ -1102,6 +1102,11 @@ export default function AuthGate({
         logoutError
       );
     } finally {
+      const browserSessionId = localStorage.getItem("food_agent_session");
+      if (browserSessionId) {
+        sessionStorage.removeItem(`food_agent_delivery_address:${browserSessionId}`);
+        sessionStorage.removeItem(`food_agent_checkout_intent:${browserSessionId}`);
+      }
       clearAuth();
       setUser(null);
       setMode(MODES.LOGIN);

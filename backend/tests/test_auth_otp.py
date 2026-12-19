@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from src.db.database import SessionLocal
 from src.db.models import User, UserVerificationCode
+from src.configs.config import config
 from src.main import app
 
 
@@ -20,6 +21,48 @@ def _unique_email() -> str:
 
 def _unique_phone() -> str:
     return f"+9198{uuid4().int % 100_000_000:08d}"
+
+
+def test_signup_with_missing_smtp_configuration_does_not_create_account(
+    monkeypatch,
+) -> None:
+    email = _unique_email()
+    monkeypatch.setattr(config, "SMTP_HOST", None)
+    monkeypatch.setattr(config, "SMTP_USERNAME", None)
+    monkeypatch.setattr(config, "SMTP_PASSWORD", None)
+    monkeypatch.setattr(config, "SMTP_FROM", None)
+
+    response = client.post(
+        "/api/auth/signup",
+        json={"email": email, "password": "StrongPassword123!"},
+    )
+
+    assert response.status_code == 503
+    with SessionLocal() as db:
+        assert db.scalar(select(User).where(User.email == email)) is None
+
+
+def test_signup_delivery_failure_removes_new_account_for_safe_retry(
+    monkeypatch,
+) -> None:
+    email = _unique_email()
+
+    def fail_delivery(**_kwargs):
+        raise RuntimeError("synthetic SMTP rejection")
+
+    monkeypatch.setattr("src.api.routes.auth.deliver_verification_code", fail_delivery)
+
+    response = client.post(
+        "/api/auth/signup",
+        json={"email": email, "password": "StrongPassword123!"},
+    )
+
+    assert response.status_code == 503
+    with SessionLocal() as db:
+        assert db.scalar(select(User).where(User.email == email)) is None
+        assert db.scalar(
+            select(UserVerificationCode).join(User).where(User.email == email)
+        ) is None
 
 
 def _create_email_user() -> dict:
@@ -92,7 +135,7 @@ def test_request_email_verification_code_creates_hashed_code(
     )
 
     assert response.status_code == 202
-    assert "generated" in response.json()["message"].lower()
+    assert response.json()["message"] == "Verification code sent."
 
     with SessionLocal() as db:
         verification_code = db.scalar(

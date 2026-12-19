@@ -9,13 +9,11 @@ import os
 import socket
 import sys
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import requests
 import uvicorn
 from sqlalchemy.engine import make_url
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -27,6 +25,11 @@ from src.configs.config import config
 from src.db.database import SessionLocal
 from src.db.models import User
 from sqlalchemy import delete
+from tests.menu_server_support import (
+    MenuBackendReadinessError,
+    stop_menu_backend,
+    wait_for_menu_backend,
+)
 
 
 def _load_menu_backend():
@@ -105,44 +108,35 @@ def menu_backend(monkeypatch):
         )
     )
 
-    thread = threading.Thread(
-        target=server.run,
-        daemon=True,
-    )
+    server_errors = []
 
+    def run_server():
+        try:
+            server.run()
+        except Exception as exc:  # Keep thread failures visible without leaking messages.
+            server_errors.append(type(exc).__name__)
+
+    thread = threading.Thread(
+        target=run_server,
+        daemon=True,
+        name="menu-backend-integration-server",
+    )
+    base_url = f"http://127.0.0.1:{port}"
     thread.start()
 
-    base_url = f"http://127.0.0.1:{port}"
-
-    for _ in range(50):
+    try:
         try:
-            if (
-                requests.get(
-                    f"{base_url}/health",
-                    timeout=0.1,
-                ).status_code
-                == 200
-            ):
-                break
-        except requests.ConnectionError:
-            time.sleep(0.05)
-    else:
-        server.should_exit = True
-        thread.join(timeout=2)
-        pytest.fail(
-            "Menu backend did not start"
-        )
+            wait_for_menu_backend(server, thread, base_url, server_errors)
+        except MenuBackendReadinessError as exc:
+            pytest.fail(
+                str(exc)
+            )
 
-    monkeypatch.setattr(
-        config,
-        "MENU_BACKEND_URL",
-        base_url,
-    )
-
-    yield SimpleNamespace(url=base_url, module=menu)
-
-    server.should_exit = True
-    thread.join(timeout=5)
+        monkeypatch.setattr(config, "MENU_BACKEND_URL", base_url)
+        yield SimpleNamespace(url=base_url, module=menu)
+    finally:
+        if not stop_menu_backend(server, thread):
+            pytest.fail("Menu backend integration server thread did not shut down cleanly.")
 
 
 @pytest.fixture
@@ -216,8 +210,26 @@ def initial_state(user_id):
         # call the order backend. This synthetic identity is isolated to this
         # in-process integration test.
         "user_id": user_id,
+        "delivery_address": {
+            "recipient_name": "Synthetic Customer",
+            "phone": "+919876543210",
+            "house_building": "10 Test Road",
+            "street_locality": "Synthetic Locality",
+            "city": "Hyderabad",
+            "state": "Telangana",
+            "postal_code": "500001",
+        },
         "finished": False,
     }
+
+
+def prepare_and_confirm(graph, state, tool_call_id):
+    """Exercise the real review tool before simulating an explicit yes."""
+    state = invoke_tool(graph, state, "confirm_order", {}, f"{tool_call_id}-review")
+    assert state["order_confirmation_pending"] is True
+    assert state["delivery_address_review"]["delivery_address"]["phone"] == "+919876543210"
+    state["messages"] = [HumanMessage(content="yes")]
+    return state
 
 
 def test_order_lifecycle_over_real_menu_backend(
@@ -258,11 +270,8 @@ def test_order_lifecycle_over_real_menu_backend(
         == "regular"
     )
 
-    # 2. Explicit customer confirmation is required before placement.
-    state["order_confirmation_pending"] = True
-    state["messages"] = [
-        HumanMessage(content="yes")
-    ]
+    # 2. The actual review tool validates current prices and delivery details.
+    state = prepare_and_confirm(tool_graph, state, "first-order")
 
     # 3. place_order sends an actual POST to the running menu backend.
     state = invoke_tool(
@@ -440,10 +449,8 @@ def test_new_order_can_be_placed_after_completed_order(
         "first-add",
     )
 
-    state["order_confirmation_pending"] = True
-    state["messages"] = [
-        HumanMessage(content="yes")
-    ]
+    state["delivery_address"] = initial_state(synthetic_order_user)["delivery_address"]
+    state = prepare_and_confirm(tool_graph, state, "second-order")
 
     state = invoke_tool(
         tool_graph,
@@ -484,10 +491,8 @@ def test_new_order_can_be_placed_after_completed_order(
     )
 
     # Confirm and place the second order.
-    state["order_confirmation_pending"] = True
-    state["messages"] = [
-        HumanMessage(content="yes")
-    ]
+    state["delivery_address"] = initial_state(synthetic_order_user)["delivery_address"]
+    state = prepare_and_confirm(tool_graph, state, "third-order")
 
     state = invoke_tool(
         tool_graph,

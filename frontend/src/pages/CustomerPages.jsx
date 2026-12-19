@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock3,
   CreditCard,
+  Heart,
   Loader2,
   MapPin,
   Minus,
@@ -32,8 +33,12 @@ function PageHeading({ kicker, title, children }) {
   return <div className="page-heading"><p className="eyebrow">{kicker}</p><h1>{title}</h1>{children && <p>{children}</p>}</div>;
 }
 
-export function HomePage({ restaurant, menu, loading, error, searchQuery, setSearchQuery, categories, selectedCategory, onCategory, navigate, onDetails, onAdd }) {
+export function HomePage({ restaurant, menu, loading, error, searchQuery, setSearchQuery, categories, selectedCategory, onCategory, navigate, onDetails, onAdd, cartUpdating = false, discoveryRestaurants = [], topRatedRestaurants = [], discoveryFacets = { cuisines: [] }, discoveryLoading = false, discoveryError = "", onDiscoveryRetry, onCuisineSelect }) {
   const featured = menu.filter(isMenuItemAvailable).slice(0, 4);
+  const ratedRestaurants = topRatedRestaurants
+    .filter((entry) => entry.average_rating != null && Number.isFinite(Number(entry.average_rating)))
+    .sort((left, right) => Number(right.average_rating) - Number(left.average_rating) || left.name.localeCompare(right.name))
+    .slice(0, 3);
   const motionDishes = useMemo(() => menu.filter(isMenuItemAvailable).slice(0, 5), [menu]);
   const heroStageRef = useRef(null);
   const editorialRef = useRef(null);
@@ -174,9 +179,23 @@ export function HomePage({ restaurant, menu, loading, error, searchQuery, setSea
       </RevealOnScroll>}
 
       <RevealOnScroll>
+        <section className="home-section home-restaurant-discovery" aria-labelledby="home-restaurants-title">
+          <div className="section-heading">
+            <div><p className="eyebrow">RESTAURANTS IN THE CATALOG</p><h2 id="home-restaurants-title">Find your next <em>table.</em></h2></div>
+            <button className="editorial-link" type="button" onClick={() => navigate("/restaurants")}>View all restaurants <ArrowRight size={16} /></button>
+          </div>
+          {discoveryError ? <div className="menu-state menu-state--error" role="alert"><span>{discoveryError}</span><button className="text-action" type="button" onClick={onDiscoveryRetry}>Try again <ArrowRight size={14} /></button></div> : discoveryLoading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading restaurant catalog...</div> : <>
+            {discoveryFacets.cuisines?.length > 0 && <div className="cuisine-collections" aria-label="Browse restaurant cuisines">{discoveryFacets.cuisines.map((cuisine) => <button key={cuisine.name} type="button" className="category-chip" onClick={() => onCuisineSelect?.(cuisine.name)}>{cuisine.name}<span>{cuisine.count}</span></button>)}</div>}
+            {ratedRestaurants.length > 0 && <div className="restaurant-collection"><h3>Highest rated listings</h3><div className="restaurant-grid">{ratedRestaurants.map((entry) => <article className="restaurant-card" key={`rated-${entry.subdomain}`}><p className="eyebrow">CATALOG RATING</p><h4>{entry.name}</h4><p>{(entry.cuisine_types || []).join(" · ") || "Cuisine details unavailable"}</p><p>Rating {Number(entry.average_rating).toFixed(1)} / 5</p><button className="primary-action" type="button" onClick={() => navigate(`/restaurants/${encodeURIComponent(entry.subdomain)}`)}>View restaurant <ArrowRight size={15} /></button></article>)}</div></div>}
+            {discoveryRestaurants.length > 0 ? <div className="restaurant-collection"><h3>Explore restaurants</h3><div className="restaurant-grid">{discoveryRestaurants.slice(0, ratedRestaurants.length ? 6 : 3).map((entry) => <article className="restaurant-card" key={entry.subdomain}><p className="eyebrow">{entry.listing_type === "demo" ? "DEMO LISTING" : "RESTAURANT"}</p><h4>{entry.name}</h4><p>{(entry.cuisine_types || []).join(" · ") || "Cuisine details unavailable"}</p><p>{[entry.locality, entry.city].filter(Boolean).join(" · ") || "Location data not available"}</p>{entry.delivery_available === true && <p>Delivery available</p>}{entry.delivery_available === false && <p>Delivery unavailable</p>}<button className="primary-action" type="button" onClick={() => navigate(`/restaurants/${encodeURIComponent(entry.subdomain)}`)}>View restaurant <ArrowRight size={15} /></button></article>)}</div></div> : <EmptyState title="No restaurants are listed yet">Restaurant listings will appear here when the catalog is available.</EmptyState>}
+          </>}
+        </section>
+      </RevealOnScroll>
+
+      <RevealOnScroll>
         <section className="home-section" aria-labelledby="featured-title">
           <div className="section-heading"><div><p className="eyebrow">FROM THIS MENU</p><h2 id="featured-title">A few dishes to <em>discover.</em></h2></div></div>
-          {error ? <div className="menu-state menu-state--error" role="alert">{error}</div> : loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading dishes...</div> : featured.length ? <div className="menu-grid home-featured-grid">{featured.map((item, index) => <FoodCard key={item.id} animationIndex={index} item={item} onDetails={onDetails} onAdd={onAdd} />)}</div> : <EmptyState title="The menu is being prepared">Please check again in a little while.</EmptyState>}
+          {error ? <div className="menu-state menu-state--error" role="alert">{error}</div> : loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading dishes...</div> : featured.length ? <div className="menu-grid home-featured-grid">{featured.map((item, index) => <FoodCard key={item.id} animationIndex={index} item={item} onDetails={onDetails} onAdd={onAdd} addPending={cartUpdating} />)}</div> : <EmptyState title="The menu is being prepared">Please check again in a little while.</EmptyState>}
         </section>
       </RevealOnScroll>
 
@@ -190,9 +209,16 @@ export function HomePage({ restaurant, menu, loading, error, searchQuery, setSea
   );
 }
 
-export function MenuPage({ restaurant, items, loading, error, searchQuery, setSearchQuery, categories, selectedCategory, onCategory, onDetails, onAdd, onRetry, sortOrder, setSortOrder }) {
+export function MenuPage({ restaurant, items, loading, error, searchQuery, setSearchQuery, categories, selectedCategory, onCategory, onDetails, onAdd, onRetry, sortOrder, setSortOrder, cartUpdating = false }) {
   const [dietFilter, setDietFilter] = useState("all");
-  const filteredItems = items.filter((item) => dietFilter === "all" || (dietFilter === "vegetarian" ? item.is_vegetarian === true : item.is_vegetarian === false));
+  const [priceFilter, setPriceFilter] = useState("all");
+  const [availableOnly, setAvailableOnly] = useState(false);
+  const filteredItems = items.filter((item) => {
+    const price = Number(item.base_price);
+    const matchesDiet = dietFilter === "all" || (dietFilter === "vegetarian" ? item.is_vegetarian === true : item.is_vegetarian === false);
+    const matchesPrice = priceFilter === "all" || (priceFilter === "under-200" ? price < 200 : priceFilter === "200-400" ? price >= 200 && price <= 400 : price > 400);
+    return matchesDiet && matchesPrice && (!availableOnly || isMenuItemAvailable(item));
+  });
   const groupedItems = categories.filter((category) => category !== "All").map((category) => ({
     category,
     items: filteredItems.filter((item) => getMenuItemCategory(item) === category),
@@ -206,14 +232,176 @@ export function MenuPage({ restaurant, items, loading, error, searchQuery, setSe
       <CategoryNavigation categories={categories} selected={selectedCategory} onSelect={onCategory} />
       <div className="catalog-diet-filters" role="group" aria-label="Filter by diet">
         {[['all', 'All dishes'], ['vegetarian', 'Vegetarian'], ['non-vegetarian', 'Non-vegetarian']].map(([value, label]) => <button key={value} type="button" aria-pressed={dietFilter === value} className={dietFilter === value ? "is-selected" : ""} onClick={() => setDietFilter(value)}>{label}</button>)}
+        <label className="sort-control"><span>Price</span><select aria-label="Filter by price" value={priceFilter} onChange={(event) => setPriceFilter(event.target.value)}><option value="all">Any price</option><option value="under-200">Under ₹200</option><option value="200-400">₹200–₹400</option><option value="over-400">Over ₹400</option></select></label>
+        <label className="availability-filter"><input type="checkbox" checked={availableOnly} onChange={(event) => setAvailableOnly(event.target.checked)} /> Available now</label>
       </div>
       <div className="catalog-result-label">{loading ? "Loading dishes" : `${filteredItems.length} ${filteredItems.length === 1 ? "dish" : "dishes"}`}</div>
-      {error ? <div className="menu-state menu-state--error" role="alert"><span>{error}</span><button className="text-action" type="button" onClick={onRetry}>Try again <ArrowRight size={14} /></button></div> : loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Setting the table...</div> : filteredItems.length ? groupedItems.map(({ category, items: group }) => <section className="menu-category-section" key={category} aria-labelledby={`menu-category-${category.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`}><header><h2 id={`menu-category-${category.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`}>{category}</h2><span>{group.length} {group.length === 1 ? "dish" : "dishes"}</span></header><div className="menu-grid catalog-grid">{group.map((item, index) => <FoodCard key={item.id} animationIndex={index} item={item} onDetails={onDetails} onAdd={onAdd} />)}</div></section>) : <EmptyState title="No dishes found">Try a different search, category, or dietary filter.</EmptyState>}
+      {error ? <div className="menu-state menu-state--error" role="alert"><span>{error}</span><button className="text-action" type="button" onClick={onRetry}>Try again <ArrowRight size={14} /></button></div> : loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Setting the table...</div> : filteredItems.length ? groupedItems.map(({ category, items: group }) => <section className="menu-category-section" key={category} aria-labelledby={`menu-category-${category.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`}><header><h2 id={`menu-category-${category.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`}>{category}</h2><span>{group.length} {group.length === 1 ? "dish" : "dishes"}</span></header><div className="menu-grid catalog-grid">{group.map((item, index) => <FoodCard key={item.id} animationIndex={index} item={item} onDetails={onDetails} onAdd={onAdd} addPending={cartUpdating} />)}</div></section>) : <EmptyState title="No dishes found">Try a different search, category, or dietary filter.</EmptyState>}
     </section>
   );
 }
 
-export function DishDetailsPage({ item, selectedVariation, setSelectedVariation, quantity, setQuantity, onAdd, navigate }) {
+export function RestaurantsPage({ restaurants, total, offset, facets, loading, error, navigate, onParamsChange, onRetry, favoriteSubdomains = [], onToggleFavorite, favoritePending = null, favoriteLoading = false, initialRequest = {} }) {
+  const [query, setQuery] = useState(initialRequest.q || "");
+  const [city, setCity] = useState(initialRequest.city || "");
+  const [cuisine, setCuisine] = useState(initialRequest.cuisine || "");
+  const [locality, setLocality] = useState(initialRequest.locality || "");
+  const [deliveryFilter, setDeliveryFilter] = useState(initialRequest.delivery || "all");
+  const [dietFilter, setDietFilter] = useState(initialRequest.diet || "all");
+  const [menuPrice, setMenuPrice] = useState(initialRequest.menu_price || "all");
+  const [minimumRating, setMinimumRating] = useState(initialRequest.min_rating || "");
+  const [sortBy, setSortBy] = useState(initialRequest.sort || "name");
+  const previousFilters = useRef(JSON.stringify([query, city, cuisine, locality, deliveryFilter, dietFilter, menuPrice, minimumRating, sortBy]));
+  const cities = facets?.cities || [];
+  const cuisines = facets?.cuisines || [];
+  const localities = facets?.localities || [];
+
+  useEffect(() => {
+    const signature = JSON.stringify([query, city, cuisine, locality, deliveryFilter, dietFilter, menuPrice, minimumRating, sortBy]);
+    if (signature === previousFilters.current) return undefined;
+    previousFilters.current = signature;
+    const timer = window.setTimeout(() => onParamsChange({
+      q: query.trim(),
+      city,
+      cuisine,
+      locality,
+      delivery: deliveryFilter,
+      diet: dietFilter,
+      menu_price: menuPrice,
+      min_rating: minimumRating,
+      sort: sortBy,
+      offset: 0,
+    }), 250);
+    return () => window.clearTimeout(timer);
+  }, [query, city, cuisine, locality, deliveryFilter, dietFilter, menuPrice, minimumRating, sortBy, onParamsChange]);
+
+  const requestPage = (nextOffset) => onParamsChange({
+    q: query.trim(),
+    city,
+    cuisine,
+    locality,
+    delivery: deliveryFilter,
+    diet: dietFilter,
+    menu_price: menuPrice,
+    min_rating: minimumRating,
+    sort: sortBy,
+    offset: nextOffset,
+  });
+  const pageSize = 12;
+  const firstResult = total ? offset + 1 : 0;
+  const lastResult = Math.min(offset + restaurants.length, total);
+  return (
+    <section className="catalog-page restaurants-page">
+      <PageHeading kicker="FIND A PLACE TO EAT" title="Restaurants">Search restaurant names, cuisines, dishes, categories, and ingredients from the catalog. Ratings and delivery details appear only when provided.</PageHeading>
+      <div className="catalog-toolbar"><SearchBar value={query} onChange={setQuery} placeholder="Search restaurants, dishes, or cuisine" label="Search restaurants" />
+        <label className="sort-control"><span>City</span><select aria-label="Filter by city" value={city} onChange={(event) => setCity(event.target.value)}><option value="">All cities</option>{cities.map((value) => <option key={value.name} value={value.name}>{value.name} ({value.count})</option>)}</select></label>
+        <label className="sort-control"><span>Cuisine</span><select aria-label="Filter by cuisine" value={cuisine} onChange={(event) => setCuisine(event.target.value)}><option value="">All cuisines</option>{cuisines.map((value) => <option key={value.name} value={value.name}>{value.name} ({value.count})</option>)}</select></label>
+        <label className="sort-control"><span>Locality</span><select aria-label="Filter by locality" value={locality} onChange={(event) => setLocality(event.target.value)}><option value="">All localities</option>{localities.map((value) => <option key={value.name} value={value.name}>{value.name} ({value.count})</option>)}</select></label>
+        <label className="sort-control"><span>Delivery</span><select aria-label="Filter by delivery availability" value={deliveryFilter} onChange={(event) => setDeliveryFilter(event.target.value)}><option value="all">Any status</option><option value="available">Available</option><option value="unavailable">Unavailable</option></select></label>
+        <label className="sort-control"><span>Diet</span><select aria-label="Filter by menu diet" value={dietFilter} onChange={(event) => setDietFilter(event.target.value)}><option value="all">Any menu</option><option value="vegetarian">Vegetarian options</option><option value="non-vegetarian">Non-vegetarian options</option></select></label>
+        <label className="sort-control"><span>Menu price</span><select aria-label="Filter by menu item price" value={menuPrice} onChange={(event) => setMenuPrice(event.target.value)}><option value="all">Any price</option><option value="under-200">Has items under ₹200</option><option value="200-400">Has items ₹200–₹400</option><option value="over-400">Has items over ₹400</option></select></label>
+        <label className="sort-control"><span>Minimum rating</span><select aria-label="Filter by minimum rating" value={minimumRating} onChange={(event) => setMinimumRating(event.target.value)}><option value="">Any rating</option><option value="3">3.0+</option><option value="4">4.0+</option><option value="4.5">4.5+</option></select></label>
+        <label className="sort-control"><span>Sort by</span><select aria-label="Sort restaurants" value={sortBy} onChange={(event) => setSortBy(event.target.value)}><option value="name">Name</option><option value="rating">Rating</option><option value="delivery-time">Delivery estimate</option><option value="minimum-order">Minimum order</option></select></label>
+      </div>
+      {error ? <div className="menu-state menu-state--error" role="alert"><span>{error}</span><button className="text-action" type="button" onClick={onRetry}>Try again <ArrowRight size={14} /></button></div> : loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Finding restaurants...</div> : restaurants.length ? <div className="restaurant-grid">{restaurants.map((restaurant) => {
+        const isFavorite = favoriteSubdomains.includes(restaurant.subdomain);
+        const favoriteBusy = favoritePending === restaurant.subdomain;
+        return <article className="restaurant-card" key={restaurant.subdomain}><p className="eyebrow">{restaurant.listing_type === "demo" ? "DEMO LISTING" : "RESTAURANT"}</p><h2>{restaurant.name}</h2><p>{(restaurant.cuisine_types || []).join(" · ") || "Cuisine details unavailable"}</p><p>{[restaurant.locality, restaurant.city].filter(Boolean).join(" · ") || "Location data not available"}</p><p>{restaurant.item_count ? `${restaurant.item_count} menu items` : "Menu not yet verified"}</p>{restaurant.menu_price_min != null && <p>Menu items from {formatCurrency(restaurant.menu_price_min)}</p>}{restaurant.average_rating != null && <p>Rating {Number(restaurant.average_rating).toFixed(1)} / 5</p>}{restaurant.delivery_estimate_minutes != null && <p>{restaurant.delivery_estimate_minutes} min estimated delivery</p>}{restaurant.delivery_available === true && <p>Delivery available</p>}{restaurant.delivery_available === false && <p>Delivery unavailable</p>}<div className="restaurant-card-actions">{Number.isFinite(restaurant.latitude) && Number.isFinite(restaurant.longitude) && <a className="text-action" href={`https://www.openstreetmap.org/?mlat=${restaurant.latitude}&mlon=${restaurant.longitude}#map=17/${restaurant.latitude}/${restaurant.longitude}`} target="_blank" rel="noreferrer"><MapPin size={14} /> View location</a>}<button className="primary-action" type="button" onClick={() => navigate(`/restaurants/${encodeURIComponent(restaurant.subdomain)}`)}>View restaurant <ArrowRight size={15} /></button><button className="favorite-toggle" type="button" disabled={favoriteBusy || favoriteLoading || !onToggleFavorite} aria-pressed={isFavorite} aria-label={`${isFavorite ? "Remove" : "Save"} ${restaurant.name} ${isFavorite ? "from" : "to"} favorites`} onClick={() => onToggleFavorite(restaurant.subdomain)}><Heart size={16} fill={isFavorite ? "currentColor" : "none"} />{favoriteBusy ? "Saving…" : isFavorite ? "Saved" : "Save"}</button></div></article>;
+      })}</div> : <EmptyState title={total ? "No restaurants on this page" : query || city || cuisine || locality || deliveryFilter !== "all" || dietFilter !== "all" || menuPrice !== "all" || minimumRating ? "No restaurants match those filters" : "No restaurants are available"}>Try another search or clear a filter.</EmptyState>}
+      {!error && total > 0 && <nav className="restaurant-pagination" aria-label="Restaurant result pages"><span>Showing {firstResult}–{lastResult} of {total}</span><div><button type="button" className="secondary-action" aria-label="Previous restaurant page" disabled={offset <= 0 || loading} onClick={() => requestPage(Math.max(0, offset - pageSize))}>Previous</button><button type="button" className="secondary-action" aria-label="Next restaurant page" disabled={offset + pageSize >= total || loading} onClick={() => requestPage(offset + pageSize)}>Next</button></div></nav>}
+    </section>
+  );
+}
+
+export function SavedRestaurantsPage({ favorites, loading, error, onRetry, onRemove, favoritePending, navigate }) {
+  return <section className="catalog-page restaurants-page">
+    <PageHeading kicker="SAVED FOR LATER" title="Your favorites">Restaurants you saved to your account.</PageHeading>
+    {error && <div className="menu-state menu-state--error" role="alert"><span>{error}</span><button className="text-action" type="button" onClick={onRetry}>Try again <ArrowRight size={14} /></button></div>}
+    {loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading saved restaurants...</div> : favorites.length ? <div className="restaurant-grid">{favorites.map((favorite) => <article className="restaurant-card" key={favorite.subdomain}><p className="eyebrow">YOUR FAVORITE</p><h2>{favorite.name}</h2><div className="restaurant-card-actions"><button className="primary-action" type="button" onClick={() => navigate(`/restaurants/${encodeURIComponent(favorite.subdomain)}`)}>View restaurant <ArrowRight size={15} /></button><button className="favorite-toggle" type="button" disabled={favoritePending === favorite.subdomain} onClick={() => onRemove(favorite.subdomain)}><Heart size={16} fill="currentColor" />{favoritePending === favorite.subdomain ? "Removing…" : "Remove"}</button></div></article>)}</div> : !error && <EmptyState title="No saved restaurants yet">Save a restaurant from discovery and it will appear here.</EmptyState>}
+  </section>;
+}
+
+export function RestaurantDetailsPage({ restaurant, restaurantMetadata, subdomain, items, loading, error, searchQuery, setSearchQuery, categories, selectedCategory, onCategory, onDetails, onAdd, onRetry, sortOrder, setSortOrder, navigate, cartUpdating = false, isFavorite = false, onToggleFavorite, favoritePending = false, favoriteLoading = false }) {
+  const [dietFilter, setDietFilter] = useState("all");
+  const [priceFilter, setPriceFilter] = useState("all");
+  const [availableOnly, setAvailableOnly] = useState(false);
+  const filteredItems = items.filter((item) => {
+    const price = Number(item.base_price);
+    const matchesDiet = dietFilter === "all" || (dietFilter === "vegetarian" ? item.is_vegetarian === true : item.is_vegetarian === false);
+    const matchesPrice = priceFilter === "all" || (priceFilter === "under-200" ? price < 200 : priceFilter === "200-400" ? price >= 200 && price <= 400 : price > 400);
+    return matchesDiet && matchesPrice && (!availableOnly || isMenuItemAvailable(item));
+  });
+  const groupedItems = categories.filter((category) => category !== "All").map((category) => ({ category, items: filteredItems.filter((item) => getMenuItemCategory(item) === category) })).filter((group) => group.items.length);
+  const [reviewData, setReviewData] = useState(null);
+  const [reviewError, setReviewError] = useState("");
+  const [reviewLoading, setReviewLoading] = useState(true);
+  const [reviewSaving, setReviewSaving] = useState(false);
+  const [reviewOrderId, setReviewOrderId] = useState("");
+  const [reviewRating, setReviewRating] = useState("5");
+  const [reviewText, setReviewText] = useState("");
+  const [reviewNotice, setReviewNotice] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    apiRequest(`/api/restaurants/${encodeURIComponent(subdomain)}/reviews`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.detail || "Reviews could not be loaded.");
+        if (active) setReviewData(data);
+      })
+      .catch((requestError) => { if (active) setReviewError(requestError.message || "Reviews could not be loaded."); })
+      .finally(() => { if (active) setReviewLoading(false); });
+    return () => { active = false; };
+  }, [subdomain]);
+
+  async function submitReview(event) {
+    event.preventDefault();
+    setReviewSaving(true);
+    setReviewError("");
+    setReviewNotice("");
+    try {
+      const response = await apiRequest(`/api/restaurants/${encodeURIComponent(subdomain)}/reviews`, {
+        method: "POST",
+        body: JSON.stringify({ order_id: reviewOrderId, rating: Number(reviewRating), review_text: reviewText }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(data?.detail || "Your review could not be submitted.");
+      const refreshed = await apiRequest(`/api/restaurants/${encodeURIComponent(subdomain)}/reviews`);
+      const refreshedData = await refreshed.json().catch(() => null);
+      if (!refreshed.ok) throw new Error(refreshedData?.detail || "Your review was saved, but the updated reviews could not be loaded.");
+      setReviewData(refreshedData);
+      setReviewText("");
+      setReviewOrderId("");
+      setReviewNotice("Your verified review was submitted.");
+    } catch (requestError) {
+      setReviewError(requestError.message || "Your review could not be submitted.");
+    } finally {
+      setReviewSaving(false);
+    }
+  }
+
+  return (
+    <section className="catalog-page restaurant-detail-page" data-restaurant-subdomain={subdomain}>
+      <button className="back-link" type="button" onClick={() => navigate("/restaurants")}><ArrowLeft size={15} /> All restaurants</button>
+      <PageHeading kicker={restaurantMetadata?.listing_type === "demo" ? "DEMO LISTING" : "RESTAURANT"} title={restaurant}>{loading ? "Loading the current menu…" : restaurantMetadata?.address ? `${restaurantMetadata.address}${items.length ? ` · ${items.length} menu items across ${Math.max(categories.length - 1, 0)} categories` : " · Menu not yet verified"}` : `${items.length} menu items across ${Math.max(categories.length - 1, 0)} categories.`}</PageHeading>
+      <div className="restaurant-detail-actions">{restaurantMetadata?.cuisine_types?.length > 0 && <span>{restaurantMetadata.cuisine_types.join(" · ")}</span>}{restaurantMetadata?.average_rating != null && <span>Rating {Number(restaurantMetadata.average_rating).toFixed(1)} / 5</span>}{restaurantMetadata?.delivery_estimate_minutes && <span>{restaurantMetadata.delivery_estimate_minutes} min estimated delivery</span>}{restaurantMetadata?.delivery_available === false && <span>Delivery unavailable</span>}{restaurantMetadata?.minimum_order_value != null && <span>Minimum order {formatCurrency(restaurantMetadata.minimum_order_value)}</span>}<button className="favorite-toggle" type="button" disabled={favoritePending || favoriteLoading || !onToggleFavorite} aria-pressed={isFavorite} aria-label={`${isFavorite ? "Remove" : "Save"} ${restaurant} ${isFavorite ? "from" : "to"} favorites`} onClick={onToggleFavorite}><Heart size={16} fill={isFavorite ? "currentColor" : "none"} />{favoritePending ? "Saving…" : isFavorite ? "Saved" : "Save restaurant"}</button></div>
+      <div className="catalog-toolbar"><SearchBar value={searchQuery} onChange={setSearchQuery} placeholder="Search dishes or ingredients" /><label className="sort-control"><span>Sort by</span><select value={sortOrder} onChange={(event) => setSortOrder(event.target.value)}><option value="recommended">Recommended</option><option value="price-low">Price: low to high</option><option value="price-high">Price: high to low</option><option value="name">Name</option></select></label></div>
+      <CategoryNavigation categories={categories} selected={selectedCategory} onSelect={onCategory} />
+      <div className="catalog-diet-filters" role="group" aria-label="Filter menu"><span className="filter-group-label">Diet</span>{[["all", "All dishes"], ["vegetarian", "Vegetarian"], ["non-vegetarian", "Non-vegetarian"]].map(([value, label]) => <button key={value} type="button" aria-pressed={dietFilter === value} className={dietFilter === value ? "is-selected" : ""} onClick={() => setDietFilter(value)}>{label}</button>)}<label className="sort-control"><span>Price</span><select aria-label="Filter by price" value={priceFilter} onChange={(event) => setPriceFilter(event.target.value)}><option value="all">Any price</option><option value="under-200">Under ₹200</option><option value="200-400">₹200–₹400</option><option value="over-400">Over ₹400</option></select></label><label className="availability-filter"><input type="checkbox" checked={availableOnly} onChange={(event) => setAvailableOnly(event.target.checked)} /> Available now</label></div>
+      <div className="catalog-result-label">{loading ? "Loading dishes" : `${filteredItems.length} ${filteredItems.length === 1 ? "dish" : "dishes"}`}</div>
+      {error ? <div className="menu-state menu-state--error" role="alert"><span>{error}</span><button className="text-action" type="button" onClick={onRetry}>Try again <ArrowRight size={14} /></button></div> : loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading dishes...</div> : groupedItems.length ? groupedItems.map(({ category, items: group }) => <section className="menu-category-section" key={category}><header><h2>{category}</h2><span>{group.length} {group.length === 1 ? "dish" : "dishes"}</span></header><div className="menu-grid catalog-grid">{group.map((item, index) => <FoodCard key={item.id} animationIndex={index} item={item} onDetails={onDetails} onAdd={onAdd} addPending={cartUpdating} />)}</div></section>) : <EmptyState title={restaurantMetadata?.listing_type === "demo" ? "Menu not yet verified" : "No dishes found"}>{restaurantMetadata?.listing_type === "demo" ? "This is a location discovery listing. FoodAI does not yet have a verified menu or ordering integration for this business." : "Try another search, category, or diet filter."}</EmptyState>}
+      <section className="restaurant-reviews" aria-labelledby="restaurant-reviews-title"><header><div><p className="eyebrow">FROM VERIFIED ORDERS</p><h2 id="restaurant-reviews-title">Customer reviews</h2></div>{reviewData?.average_rating != null && <strong>{reviewData.average_rating} / 5 · {reviewData.total} reviews</strong>}</header>
+        {reviewError && <p className="page-error" role="alert">{reviewError}</p>}
+        {reviewNotice && <p className="page-success" role="status">{reviewNotice}</p>}
+        {reviewLoading ? <p role="status">Loading reviews…</p> : reviewData?.reviews?.length ? <div className="review-list">{reviewData.reviews.map((review) => <article className="review-card" key={review.id}><p className="review-rating" aria-label={`${review.rating} out of 5 stars`}>{"★".repeat(review.rating)}{"☆".repeat(5 - review.rating)} <span>Verified purchase</span></p><p>{review.review_text}</p><small>{new Date(review.created_at).toLocaleDateString()}</small></article>)}</div> : !reviewError && <p>No verified reviews yet.</p>}
+        {!reviewLoading && reviewData?.eligible_orders?.length > 0 && <form className="review-form" onSubmit={submitReview}><h3>Review a completed order</h3><label>Completed order<select required value={reviewOrderId} onChange={(event) => setReviewOrderId(event.target.value)}><option value="">Choose an order</option>{reviewData.eligible_orders.map((order) => <option key={order.order_id} value={order.order_id}>{order.order_id}</option>)}</select></label><label>Rating<select required value={reviewRating} onChange={(event) => setReviewRating(event.target.value)}><option value="5">5 — Excellent</option><option value="4">4 — Good</option><option value="3">3 — Okay</option><option value="2">2 — Poor</option><option value="1">1 — Bad</option></select></label><label>Your review<textarea required minLength={1} maxLength={1000} value={reviewText} onChange={(event) => setReviewText(event.target.value)} /></label><button className="primary-action" type="submit" disabled={reviewSaving || !reviewOrderId || !reviewText.trim()}>{reviewSaving ? "Submitting…" : "Submit verified review"}</button></form>}
+        {!reviewLoading && reviewData?.eligible_orders?.length === 0 && <p>Only orders with a recorded completed or delivered status qualify. No eligible orders were found for this restaurant.</p>}
+      </section>
+    </section>
+  );
+}
+
+export function DishDetailsPage({ item, selectedVariation, setSelectedVariation, quantity, setQuantity, onAdd, navigate, adding = false, remainingQuantity = 99 }) {
   if (!item) return <EmptyState title="Dish not found" action={() => navigate("/menu")}>This dish isn’t available in the current menu.</EmptyState>;
   const variations = Array.isArray(item.variations) ? item.variations : [];
   const available = isMenuItemAvailable(item);
@@ -225,7 +413,8 @@ export function DishDetailsPage({ item, selectedVariation, setSelectedVariation,
         <div className="dish-image"><FoodImage item={item} variant="detail" /></div>
         <div className="dish-content"><p className="eyebrow">{item.category || item.category_name || "FROM THE MENU"}</p><h1>{item.title}</h1><p className="dish-description">{item.description || "Details and ingredients are provided by the restaurant."}</p><strong className="dish-price">{formatCurrency(price)}</strong>
           {variations.length > 0 && <fieldset className="dish-options"><legend>Choose an option</legend>{variations.map((variation) => <label className={`dish-option${selectedVariation?.id === variation.id ? " is-selected" : ""}`} key={variation.id}><input type="radio" name="dish-variation" checked={selectedVariation?.id === variation.id} onChange={() => setSelectedVariation(variation)} /><span>{variation.name}</span><strong>{formatCurrency(variation.price)}</strong></label>)}</fieldset>}
-          <div className="dish-purchase-row"><div className="dish-quantity"><span>Quantity</span><div><button type="button" aria-label="Decrease quantity" onClick={() => setQuantity((value) => Math.max(1, Number(value) - 1))}><Minus size={14} /></button><strong>{quantity}</strong><button type="button" aria-label="Increase quantity" onClick={() => setQuantity((value) => Math.min(99, Number(value) + 1))}><Plus size={14} /></button></div></div><button className="primary-action" type="button" onClick={() => onAdd(item, quantity)} disabled={!available || (variations.length > 0 && !selectedVariation)}><ShoppingCart size={16} /> Add to cart</button></div>
+          <div className="dish-purchase-row"><div className="dish-quantity"><span>Quantity</span><div><button type="button" aria-label="Decrease quantity" disabled={quantity <= 1 || adding} onClick={() => setQuantity((value) => Math.max(1, Number(value) - 1))}><Minus size={14} /></button><strong aria-live="polite">{quantity}</strong><button type="button" aria-label={`Increase quantity, maximum ${Math.min(99, remainingQuantity)} for this cart line`} disabled={adding || quantity >= Math.min(99, remainingQuantity)} onClick={() => setQuantity((value) => Math.min(Math.min(99, remainingQuantity), Number(value) + 1))}><Plus size={14} /></button></div></div><button className="primary-action" type="button" onClick={() => onAdd(item, quantity)} disabled={!available || adding || remainingQuantity < quantity || (variations.length > 0 && !selectedVariation)} aria-busy={adding || undefined}><ShoppingCart size={16} /> {adding ? "Adding…" : "Add to cart"}</button></div>
+          {remainingQuantity < 1 && <p className="availability-message" role="status">This cart line has reached the limit of 99 units.</p>}
           {!available && <p className="availability-message">This item is currently unavailable.</p>}
         </div>
       </div>
@@ -233,7 +422,7 @@ export function DishDetailsPage({ item, selectedVariation, setSelectedVariation,
   );
 }
 
-export function CartPage({ cart, cartCount, menu, subtotal, updating, onAdd, onDecrease, onRemove, onClear, navigate }) {
+export function CartPage({ cart, cartCount, menu, subtotal, updating, loading = false, loadError = "", onRetry, onAdd, onDecrease, onRemove, onClear, navigate }) {
   const [removingItemIds, setRemovingItemIds] = useState(() => new Set());
   async function removeLine(item) {
     setRemovingItemIds((current) => new Set(current).add(item.id));
@@ -248,9 +437,9 @@ export function CartPage({ cart, cartCount, menu, subtotal, updating, onAdd, onD
     }
   }
 
-  if (!cart.length) return <section className="cart-page"><PageHeading kicker="YOUR ORDER" title="Your cart" /><aside className="cart-empty-summary" role="complementary" aria-label="Cart summary"><span className="cart-count">{cartCount} items</span></aside><EmptyState title="Your cart is empty" action={() => navigate("/menu")}>Choose a dish from the menu to get started.</EmptyState></section>;
+  if (!cart.length) return <section className="cart-page"><PageHeading kicker="YOUR ORDER" title="Your cart" />{loadError && <div className="page-error" role="alert">{loadError}<button type="button" onClick={onRetry}>Refresh cart</button></div>}{loading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading your saved cart…</div> : <><aside className="cart-empty-summary" role="complementary" aria-label="Cart summary"><span className="cart-count">{cartCount} items</span></aside><EmptyState title="Your cart is empty" action={() => navigate("/menu")}>Choose a dish from the menu to get started.</EmptyState></>}</section>;
   return (
-    <section className="cart-page"><PageHeading kicker="YOUR ORDER" title="Your cart">Review your dishes before checkout.</PageHeading><div className="cart-page-layout"><div className="cart-page-items">{cart.map((item) => { const menuItem = menu.find((entry) => String(entry.id) === String(item.item_id)) || item; const removing = removingItemIds.has(item.id); return <article className={`cart-page-item cart-item${removing ? " is-removing" : ""}`} aria-busy={removing || undefined} inert={removing} key={item.id}><FoodImage item={menuItem} variant="cart" /><div className="cart-page-item-info"><h2>{item.title}</h2>{item.variation?.name && item.variation.name !== "no_variant" && <span>{item.variation.name}</span>}<strong>{formatCurrency(item.base_price)} each</strong></div><div className="quantity-controls"><button type="button" disabled={updating} onClick={() => item.quantity <= 1 ? removeLine(item) : onDecrease(item)} aria-label={`Decrease quantity of ${item.title}`}><Minus size={13} /></button><span className="cart-quantity-value" key={item.quantity}>{item.quantity}</span><button type="button" disabled={updating} onClick={() => onAdd(item, 1)} aria-label={`Increase quantity of ${item.title}`}><Plus size={13} /></button><button type="button" className="delete-button" disabled={updating} onClick={() => void removeLine(item)} aria-label={`Remove ${item.title}`}><Trash2 size={14} /></button></div></article>; })}<button type="button" className="text-action cart-clear-link" onClick={onClear} disabled={updating}>Clear cart</button></div><aside className="cart-page-summary" role="complementary" aria-label="Cart summary"><div className="cart-page-count"><span>Items</span><strong key={cartCount}>{cartCount} items</strong></div><CartSummary subtotal={subtotal} navigate={navigate} /></aside></div></section>
+    <section className="cart-page"><PageHeading kicker="YOUR ORDER" title="Your cart">Review your dishes before checkout.</PageHeading>{loadError && <div className="page-error" role="alert">{loadError}<button type="button" onClick={onRetry}>Refresh cart</button></div>}{updating && <div className="cart-updating-message" role="status"><Loader2 className="spin" size={16} /> Saving your cart…</div>}<div className="cart-page-layout"><div className="cart-page-items">{cart.map((item) => { const menuItem = menu.find((entry) => String(entry.id) === String(item.item_id)) || item; const removing = removingItemIds.has(item.id); const atLimit = Number(item.quantity) >= 99; return <article className={`cart-page-item cart-item${removing ? " is-removing" : ""}`} aria-busy={removing || undefined} inert={removing} key={item.id}><FoodImage item={menuItem} variant="cart" /><div className="cart-page-item-info"><h2>{item.title}</h2>{item.variation?.name && item.variation.name !== "no_variant" && <span>{item.variation.name}</span>}<strong>{formatCurrency(item.base_price)} each</strong></div><div className="quantity-controls"><button type="button" disabled={updating} onClick={() => item.quantity <= 1 ? removeLine(item) : onDecrease(item)} aria-label={`Decrease quantity of ${item.title}`}><Minus size={13} /></button><span className="cart-quantity-value" aria-live="polite" key={item.quantity}>{item.quantity}</span><button type="button" disabled={updating || atLimit} onClick={() => onAdd(item, 1)} aria-label={atLimit ? `Maximum quantity 99 for ${item.title}` : `Increase quantity of ${item.title}`}><Plus size={13} /></button><button type="button" className="delete-button" disabled={updating} onClick={() => void removeLine(item)} aria-label={`Remove ${item.title}`}><Trash2 size={14} /></button></div></article>; })}<button type="button" className="text-action cart-clear-link" onClick={onClear} disabled={updating}>Clear cart</button></div><aside className="cart-page-summary" role="complementary" aria-label="Cart summary"><div className="cart-page-count"><span>Items</span><strong key={cartCount}>{cartCount} items</strong></div><CartSummary subtotal={subtotal} navigate={navigate} /></aside></div></section>
   );
 }
 
@@ -258,8 +447,51 @@ export function CartSummary({ subtotal, navigate, checkout = false, onCheckout, 
   return <aside className="cart-summary-card"><p className="eyebrow">ORDER SUMMARY</p><div className="cart-total"><span>Item subtotal</span><strong className="cart-subtotal-value" key={subtotal}>{formatCurrency(subtotal)}</strong></div><p className="cart-summary-note">This is the menu item subtotal. Any applicable charges and final total are confirmed by the restaurant.</p>{checkout ? <button className="checkout-button" type="button" onClick={onCheckout} disabled={loading}>{loading ? <><Loader2 className="spin" size={16} /> Placing order...</> : <>Place order <ArrowRight size={15} /></>}</button> : <button className="checkout-button" type="button" onClick={() => navigate("/checkout")}>Continue to checkout <ArrowRight size={15} /></button>}<button className="secondary-action cart-continue" type="button" onClick={() => navigate("/menu")}>Continue shopping</button></aside>;
 }
 
-export function CheckoutPage({ cart, subtotal, placing, error, onPlaceOrder, navigate }) {
-  return <section className="checkout-page"><PageHeading kicker="CHECKOUT" title="Review your order">Your order will be sent to the restaurant for confirmation.</PageHeading>{error && <div className="page-error" role="alert">{error}</div>}{cart.length ? <div className="checkout-layout"><div className="checkout-review"><div className="checkout-info-card"><CreditCard size={18} /><div><strong>No online payment is collected here</strong><p>Payment and any additional charges are handled according to the restaurant’s checkout process.</p></div></div><h2>Order items</h2>{cart.map((item) => <div className="checkout-line" key={item.id}><span>{item.quantity} × {item.title}{item.variation?.name && item.variation.name !== "no_variant" ? ` · ${item.variation.name}` : ""}</span><strong>{formatCurrency(Number(item.base_price) * Number(item.quantity))}</strong></div>)}<button className="back-link" type="button" onClick={() => navigate("/cart")}><ArrowLeft size={15} /> Edit cart</button></div><CartSummary subtotal={subtotal} checkout onCheckout={onPlaceOrder} loading={placing} /></div> : <EmptyState title="Your cart is empty" action={() => navigate("/menu")}>Add a dish before continuing to checkout.</EmptyState>}</section>;
+export function CheckoutPage({ cart, subtotal, placing, cartUpdating = false, cartLoading = false, error, onPlaceOrder, navigate, storageKey = "food_agent_delivery_address" }) {
+  const emptyAddress = { recipient_name: "", phone: "", house_building: "", street_locality: "", landmark: "", city: "", state: "", postal_code: "", delivery_instructions: "" };
+  const [address, setAddress] = useState(() => {
+    try { return { ...emptyAddress, ...JSON.parse(sessionStorage.getItem(storageKey) || "{}") }; }
+    catch { return emptyAddress; }
+  });
+  const [fieldErrors, setFieldErrors] = useState({});
+  const fields = [
+    ["recipient_name", "Recipient name", "text", true], ["phone", "Mobile number", "tel", true],
+    ["house_building", "House / building", "text", true], ["street_locality", "Street / locality", "text", true],
+    ["landmark", "Landmark (optional)", "text", false], ["city", "City", "text", true],
+    ["state", "State", "text", true], ["postal_code", "PIN code", "text", true],
+  ];
+  function updateAddress(field, value) {
+    const next = { ...address, [field]: value };
+    setAddress(next);
+    sessionStorage.setItem(storageKey, JSON.stringify(next));
+    setFieldErrors((current) => ({ ...current, [field]: undefined }));
+  }
+  function submitOrder() {
+    const errors = {};
+    for (const [field, label, , required] of fields) {
+      const value = address[field].trim();
+      if (required && !value) errors[field] = `${label} is required.`;
+      if (value.length > ({ recipient_name: 100, phone: 20, house_building: 100, street_locality: 200, landmark: 150, city: 100, state: 100, postal_code: 6 }[field])) errors[field] = `${label} is too long.`;
+    }
+    const phone = address.phone.replace(/[\s()-]/g, "");
+    const digits = phone.startsWith("+91") ? phone.slice(3) : phone.startsWith("91") && phone.length === 12 ? phone.slice(2) : phone;
+    if (phone && !/^[6-9]\d{9}$/.test(digits)) errors.phone = "Enter a valid 10-digit Indian mobile number.";
+    if (address.postal_code && !/^[1-9]\d{5}$/.test(address.postal_code.trim())) errors.postal_code = "Enter a valid 6-digit Indian PIN code.";
+    if (address.delivery_instructions.length > 500) errors.delivery_instructions = "Instructions must be 500 characters or fewer.";
+    setFieldErrors(errors);
+    if (Object.keys(errors).length) return;
+    const normalizedPhone = `+91${digits}`;
+    const normalized = Object.fromEntries(Object.entries(address).map(([key, value]) => [key, value.trim() || null]));
+    normalized.phone = normalizedPhone;
+    normalized.postal_code = address.postal_code.trim();
+    onPlaceOrder(normalized);
+  }
+  return <section className="checkout-page"><PageHeading kicker="CHECKOUT" title="Review your order">Add delivery details, then review before placing your order.</PageHeading>{error && <div className="page-error" role="alert">{error}</div>}{cart.length ? <div className="checkout-layout"><div className="checkout-review"><div className="checkout-info-card"><CreditCard size={18} /><div><strong>No online payment is collected here</strong><p>Payment and any additional charges are handled according to the restaurant’s checkout process.</p></div></div><h2>Delivery details</h2><form className="delivery-address-form" onSubmit={(event) => { event.preventDefault(); submitOrder(); }}>{fields.map(([field, label, type, required]) => <label className={fieldErrors[field] ? "has-error" : ""} key={field} htmlFor={`delivery-${field}`}>{label}{required && <span aria-hidden="true"> *</span>}<input id={`delivery-${field}`} name={field} type={type} value={address[field]} maxLength={({ recipient_name: 100, phone: 20, house_building: 100, street_locality: 200, landmark: 150, city: 100, state: 100, postal_code: 6 })[field]} autoComplete={({ recipient_name: "name", phone: "tel", house_building: "address-line1", street_locality: "address-line2", city: "address-level2", state: "address-level1", postal_code: "postal-code" })[field]} onChange={(event) => updateAddress(field, event.target.value)} aria-invalid={Boolean(fieldErrors[field])} aria-describedby={fieldErrors[field] ? `delivery-${field}-error` : undefined} />{fieldErrors[field] && <small id={`delivery-${field}-error`} role="alert">{fieldErrors[field]}</small>}</label>)}<label className={fieldErrors.delivery_instructions ? "has-error" : ""} htmlFor="delivery-instructions">Delivery instructions (optional)<textarea id="delivery-instructions" name="delivery_instructions" rows="3" maxLength={500} value={address.delivery_instructions} onChange={(event) => updateAddress("delivery_instructions", event.target.value)} />{fieldErrors.delivery_instructions && <small role="alert">{fieldErrors.delivery_instructions}</small>}</label></form>{address.recipient_name.trim() && <section className="checkout-address-review" aria-label="Delivery address review"><strong>Delivering to {address.recipient_name.trim()}</strong><span>{[address.house_building, address.street_locality, address.landmark, address.city, address.state, address.postal_code].map((value) => value.trim()).filter(Boolean).join(", ")}</span><span>{address.phone.trim()}</span>{address.delivery_instructions.trim() && <span>Instructions: {address.delivery_instructions.trim()}</span>}</section>}<h2>Order items</h2>{cart.map((item) => <div className="checkout-line" key={item.id}><span>{item.quantity} × {item.title}{item.variation?.name && item.variation.name !== "no_variant" ? ` · ${item.variation.name}` : ""}</span><strong>{formatCurrency(Number(item.base_price) * Number(item.quantity))}</strong></div>)}<button className="back-link" type="button" onClick={() => navigate("/cart")}><ArrowLeft size={15} /> Edit cart</button></div><CartSummary subtotal={subtotal} checkout onCheckout={submitOrder} loading={placing || cartUpdating} /></div> : cartLoading ? <div className="menu-state" role="status"><Loader2 className="spin" size={20} />Loading your saved cart…</div> : <EmptyState title="Your cart is empty" action={() => navigate("/menu")}>Add a dish before continuing to checkout.</EmptyState>}</section>;
+}
+
+function DeliveryAddressView({ address }) {
+  if (!address || typeof address !== "object") return null;
+  return <section className="order-delivery-address" aria-label="Delivery address"><h3>Delivery address</h3><strong>{address.recipient_name}</strong><span>{address.house_building}, {address.street_locality}</span>{address.landmark && <span>Near {address.landmark}</span>}<span>{address.city}, {address.state} {address.postal_code}</span><span>{address.phone}</span>{address.delivery_instructions && <p>Instructions: {address.delivery_instructions}</p>}</section>;
 }
 
 function orderItems(order) {
@@ -274,7 +506,7 @@ export function OrderStatus({ status }) {
 }
 
 export function OrderCard({ order, navigate, onReorder, onCancel, cancelling }) {
-  return <article className="order-card"><div className="order-card-top"><div><p className="eyebrow">ORDER</p><button className="order-id-link" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>{order.order_id}<ChevronRight size={15} /></button></div><OrderStatus status={order.status} /></div><div className="order-card-items">{orderItems(order).slice(0, 3).map((item, index) => <span key={`${item.item_id || item.title || "item"}-${index}`}>{item.title || item.item_title || item.name || "Menu item"}{item.quantity ? ` × ${item.quantity}` : ""}</span>)}</div><div className="order-card-meta"><span><Clock3 size={13} />{order.created_at ? new Date(order.created_at).toLocaleString() : "Date unavailable"}</span><strong>{formatCurrency(order.subtotal)}</strong></div><div className="order-card-actions"><button className="secondary-action" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>View details</button><button className="text-action" type="button" onClick={() => onReorder(order.order_id)}>Reorder with FoodAI</button>{String(order.status).toLowerCase() === "confirmed" && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</div></article>;
+  return <article className="order-card"><div className="order-card-top"><div><p className="eyebrow">ORDER</p><button className="order-id-link" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>{order.order_id}<ChevronRight size={15} /></button></div><OrderStatus status={order.status} /></div><div className="order-card-items">{orderItems(order).slice(0, 3).map((item, index) => <span key={`${item.item_id || item.title || "item"}-${index}`}>{item.title || item.item_title || item.name || "Menu item"}{item.quantity ? ` × ${item.quantity}` : ""}</span>)}</div>{order.delivery_address && <p className="order-address-summary">Delivering to {order.delivery_address.recipient_name} · {order.delivery_address.city}</p>}<div className="order-card-meta"><span><Clock3 size={13} />{order.created_at ? new Date(order.created_at).toLocaleString() : "Date unavailable"}</span><strong>{formatCurrency(order.subtotal)}</strong></div><div className="order-card-actions"><button className="secondary-action" type="button" onClick={() => navigate(`/orders/${encodeURIComponent(order.order_id)}`)}>View details</button><button className="text-action" type="button" onClick={() => onReorder(order.order_id)}>Reorder with FoodAI</button>{String(order.status).toLowerCase() === "confirmed" && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</div></article>;
 }
 
 export function OrdersPage({ navigate, onReorder, onCancel, cancellingId, actionError = "" }) {
@@ -331,11 +563,13 @@ export function OrderConfirmationPage({ order, loading, error, navigate, onCance
   if (error || !order) return <EmptyState title="Order details unavailable" action={() => navigate("/orders")}>{error || "We couldn’t find this order."}</EmptyState>;
   const cancelled = ["cancelled", "canceled"].includes(String(order.status).toLowerCase());
   const confirmed = String(order.status).toLowerCase() === "confirmed";
-  return <section className="order-confirmation"><div className="confirmation-mark"><CheckCircle2 size={26} /></div><p className="eyebrow">ORDER DETAILS</p><h1>{cancelled ? "This order was cancelled." : confirmed ? "Thank you for your order." : "Order status"}</h1><p className="confirmation-copy">{cancelled ? "The restaurant confirmed cancellation of this order." : confirmed ? "This order is confirmed and saved in your order history." : "The restaurant has not confirmed this order status."}</p>{actionError && <div className="page-error" role="alert">{actionError}</div>}<article className="order-detail-card"><div className="order-card-top"><div><small>Order ID</small><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><div className="order-detail-meta"><span>{order.restaurant_name || "Restaurant"}</span><span>{order.created_at ? new Date(order.created_at).toLocaleString() : ""}</span></div>{orderItems(order).map((item, index) => <div className="checkout-line" key={`${item.item_id || item.title || "item"}-${index}`}><span>{item.quantity || 1} × {item.title || item.item_title || item.name || "Menu item"}</span><strong>{formatCurrency(Number(item.base_price || item.price || 0) * Number(item.quantity || 1))}</strong></div>)}<div className="cart-total detail-total"><span>Recorded subtotal</span><strong>{formatCurrency(order.subtotal)}</strong></div><p className="cart-summary-note">This recorded item subtotal is not a payment receipt or checkout total.</p>{confirmed && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</article><div className="confirmation-actions"><button className="primary-action" type="button" onClick={() => navigate("/orders")}>View my orders <ArrowRight size={15} /></button><button className="secondary-action" type="button" onClick={() => navigate("/menu")}>Back to menu</button></div></section>;
+  return <section className="order-confirmation"><div className="confirmation-mark"><CheckCircle2 size={26} /></div><p className="eyebrow">ORDER DETAILS</p><h1>{cancelled ? "This order was cancelled." : confirmed ? "Thank you for your order." : "Order status"}</h1><p className="confirmation-copy">{cancelled ? "The restaurant confirmed cancellation of this order." : confirmed ? "This order is confirmed and saved in your order history." : "The restaurant has not confirmed this order status."}</p>{actionError && <div className="page-error" role="alert">{actionError}</div>}<article className="order-detail-card"><div className="order-card-top"><div><small>Order ID</small><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><div className="order-detail-meta"><span>{order.restaurant_name || "Restaurant"}</span><span>{order.created_at ? new Date(order.created_at).toLocaleString() : ""}</span></div><DeliveryAddressView address={order.delivery_address} />{orderItems(order).map((item, index) => <div className="checkout-line" key={`${item.item_id || item.title || "item"}-${index}`}><span>{item.quantity || 1} × {item.title || item.item_title || item.name || "Menu item"}</span><strong>{formatCurrency(Number(item.base_price || item.price || 0) * Number(item.quantity || 1))}</strong></div>)}<div className="cart-total detail-total"><span>Recorded subtotal</span><strong>{formatCurrency(order.subtotal)}</strong></div><p className="cart-summary-note">This recorded item subtotal is not a payment receipt or checkout total.</p>{confirmed && <button className="cancel-order" type="button" disabled={cancelling} onClick={() => onCancel(order)}>{cancelling ? "Cancelling..." : "Cancel order"}</button>}</article><div className="confirmation-actions"><button className="primary-action" type="button" onClick={() => navigate("/orders")}>View my orders <ArrowRight size={15} /></button><button className="secondary-action" type="button" onClick={() => navigate("/menu")}>Back to menu</button></div></section>;
 }
 
-export function AssistantPage({ restaurant, messages, input, setInput, sending, onSend }) {
+export function AssistantPage({ restaurant, messages, input, setInput, sending, onSend, deliveryAddressRequest, deliveryAddressDraft = {}, deliveryAddressError = "", onSaveDeliveryAddress, deliveryOrderReview, onEditDeliveryAddress, onConfirmDeliveryOrder, onCancelCheckout }) {
   const messagesRef = useRef(null);
+  const [addressForm, setAddressForm] = useState({});
+  const [addressSaving, setAddressSaving] = useState(false);
 
   useEffect(() => {
     const container = messagesRef.current;
@@ -347,7 +581,18 @@ export function AssistantPage({ restaurant, messages, input, setInput, sending, 
     });
   }, [messages, sending]);
 
-  return <section className="assistant-page"><PageHeading kicker={`FOODAI · ${restaurant.toUpperCase()}`} title="What sounds good?">Ask about dishes, ingredients, or ideas for your next meal.</PageHeading><div className="assistant-workspace"><div className="assistant-welcome"><span className="ai-avatar"><Bot size={21} /></span><h2>Your food assistant</h2><p>FoodAI can help you explore the restaurant’s menu using your conversation and preferences.</p><div className="assistant-prompts"><button type="button" onClick={() => onSend(null, "What do you recommend?")} disabled={sending}>What do you recommend?</button><button type="button" onClick={() => onSend(null, "I’m in the mood for something spicy.")} disabled={sending}>Something spicy</button><button type="button" onClick={() => onSend(null, "Show me vegetarian options.")} disabled={sending}>Vegetarian options</button></div></div><div className="assistant-conversation"><div ref={messagesRef} className="messages assistant-messages" aria-live="polite" aria-relevant="additions text">{messages.map((message, index) => <div key={index} className={`message ${message.role === "user" ? "user-message" : "ai-message"}`}>{message.role !== "user" && <span className="message-avatar"><Bot size={14} /></span>}<div className="message-bubble">{message.content}</div></div>)}{sending && <div className="message ai-message typing" role="status" aria-label="FoodAI is responding"><span className="message-avatar"><Bot size={14} /></span><div className="message-bubble typing-dots"><i /><i /><i /></div></div>}</div><form className="chat-input assistant-chat-input" onSubmit={onSend}><label className="visually-hidden" htmlFor="assistant-message">Message FoodAI</label><input id="assistant-message" value={input} onChange={(event) => setInput(event.target.value)} placeholder="Ask me what you’d like..." disabled={sending} /><button type="submit" disabled={!input.trim() || sending} aria-label="Send message">{sending ? <Loader2 className="spin" size={17} /> : <Send size={17} />}</button></form></div></div></section>;
+  const addressFields = [
+    ["recipient_name", "Recipient name", true], ["phone", "Mobile number", true],
+    ["house_building", "House or building", true], ["street_locality", "Street or locality", true],
+    ["landmark", "Landmark (optional)", false], ["city", "City", true],
+    ["state", "State", true], ["postal_code", "PIN code", true],
+    ["delivery_instructions", "Delivery instructions (optional)", false],
+  ];
+  const requestedFields = deliveryAddressRequest?.missing_fields?.length
+    ? addressFields.filter(([key, , required]) => deliveryAddressRequest.missing_fields.includes(key) || !required)
+    : addressFields;
+  const review = deliveryOrderReview;
+  return <section className="assistant-page"><PageHeading kicker={`FOODAI · ${restaurant.toUpperCase()}`} title="What sounds good?">Ask about dishes, ingredients, or ideas for your next meal.</PageHeading><div className="assistant-workspace"><div className="assistant-welcome"><span className="ai-avatar"><Bot size={21} /></span><h2>Your food assistant</h2><p>FoodAI can help you explore the restaurant’s menu using your conversation and preferences.</p><div className="assistant-prompts"><button type="button" onClick={() => onSend(null, "What do you recommend?")} disabled={sending}>What do you recommend?</button><button type="button" onClick={() => onSend(null, "I’m in the mood for something spicy.")} disabled={sending}>Something spicy</button><button type="button" onClick={() => onSend(null, "Show me vegetarian options.")} disabled={sending}>Vegetarian options</button></div></div><div className="assistant-conversation"><div ref={messagesRef} className="messages assistant-messages" aria-live="polite" aria-relevant="additions text">{messages.map((message, index) => <div key={index} className={`message ${message.role === "user" ? "user-message" : "ai-message"}`}>{message.role !== "user" && <span className="message-avatar"><Bot size={14} /></span>}<div className="message-bubble">{message.content}</div></div>)}{sending && <div className="message ai-message typing" role="status" aria-label="FoodAI is responding"><span className="message-avatar"><Bot size={14} /></span><div className="message-bubble typing-dots"><i /><i /><i /></div></div>}</div>{deliveryAddressRequest && <form key={`${restaurant}:${deliveryAddressRequest.missing_fields?.join(",") || "all"}`} className="chat-address-panel" onSubmit={async (event) => { event.preventDefault(); setAddressSaving(true); try { await onSaveDeliveryAddress(addressForm); } finally { setAddressSaving(false); } }}><h3>Where should we deliver?</h3><p>These details stay out of the chat transcript. Required fields are marked.</p><div className="chat-address-grid">{requestedFields.map(([key, label, required]) => <label key={key}>{label}{key === "delivery_instructions" ? <textarea value={addressForm[key] ?? deliveryAddressDraft[key] ?? ""} maxLength={500} onChange={(event) => setAddressForm((old) => ({ ...old, [key]: event.target.value }))} /> : <input value={addressForm[key] ?? deliveryAddressDraft[key] ?? ""} required={required} maxLength={key === "street_locality" ? 200 : 100} inputMode={key === "phone" || key === "postal_code" ? "numeric" : undefined} autoComplete={key === "recipient_name" ? "name" : key === "phone" ? "tel" : "off"} onChange={(event) => setAddressForm((old) => ({ ...old, [key]: event.target.value }))} />}</label>)}</div>{deliveryAddressError && <p className="chat-address-error" role="alert">{typeof deliveryAddressError === "string" ? deliveryAddressError : "Review the delivery details and try again."}</p>}<div className="chat-review-actions"><button className="secondary-action" type="button" onClick={onCancelCheckout} disabled={sending}>Cancel checkout</button><button className="primary-action" type="submit" disabled={addressSaving || sending}>{addressSaving ? "Saving…" : "Save delivery details"}</button></div></form>}{review && <section className="chat-order-review" aria-label="Order review"><p className="eyebrow">REVIEW BEFORE ORDERING</p><h3>{review.restaurant_name}</h3><ul>{(review.items || []).map((item, index) => <li key={`${item.item_id}-${index}`}><span>{item.quantity} × {item.title}{item.variation?.name ? ` · ${item.variation.name}` : ""}</span><strong>{formatCurrency(Number(item.base_price) * Number(item.quantity))}</strong></li>)}</ul><p className="chat-review-total"><span>Item subtotal</span><strong>{formatCurrency(review.subtotal)}</strong></p><div className="chat-review-address"><strong>Deliver to {review.delivery_address?.recipient_name}</strong><span>{[review.delivery_address?.house_building, review.delivery_address?.street_locality, review.delivery_address?.landmark, review.delivery_address?.city, review.delivery_address?.state, review.delivery_address?.postal_code].filter(Boolean).join(", ")}</span><span>{review.delivery_address?.phone}</span>{review.delivery_address?.delivery_instructions && <span>{review.delivery_address.delivery_instructions}</span>}</div><p className="chat-review-confirmation">Your order will be placed only after you confirm below.</p><div className="chat-review-actions"><button className="secondary-action" type="button" onClick={onCancelCheckout} disabled={sending}>Cancel checkout</button><button className="secondary-action" type="button" onClick={() => { setAddressForm(review.delivery_address || {}); onEditDeliveryAddress(); }} disabled={sending}>Edit delivery details</button><button className="primary-action" type="button" onClick={onConfirmDeliveryOrder} disabled={sending}>{sending ? "Confirming…" : "Confirm and place order"}</button></div></section>}<form className="chat-input assistant-chat-input" onSubmit={onSend}><label className="visually-hidden" htmlFor="assistant-message">Message FoodAI</label><input id="assistant-message" value={input} onChange={(event) => setInput(event.target.value)} placeholder="Ask me what you’d like..." disabled={sending} /><button type="submit" disabled={!input.trim() || sending} aria-label="Send message">{sending ? <Loader2 className="spin" size={17} /> : <Send size={17} />}</button></form></div></div></section>;
 }
 
 export function ProfilePage({ user, onSignOut }) {

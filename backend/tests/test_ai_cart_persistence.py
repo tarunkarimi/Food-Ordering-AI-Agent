@@ -1,8 +1,10 @@
 """AI cart-tool to persistent-cart synchronization tests."""
 
+import json
 from unittest.mock import Mock, patch
 
 import requests
+import pytest
 from sqlalchemy import delete
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import select
@@ -15,6 +17,37 @@ from src.db.models import Cart as PersistentCart, OrderHistory, OrderOperation, 
 
 from tests.test_cart_tools import make_cart, make_state, menu_response, run_tool
 from tests.test_authenticated_cart import auth_headers, client, signup_and_login
+
+
+@pytest.fixture(autouse=True)
+def current_checkout_menu(monkeypatch):
+    monkeypatch.setattr(
+        "src.agents.tools.cart._fetch_menu_items_for_tenant",
+        lambda _subdomain: (menu_response().json.return_value["items"], None),
+    )
+
+
+SYNTHETIC_DELIVERY_ADDRESS = {
+    "recipient_name": "Synthetic Customer",
+    "phone": "+919876543210",
+    "house_building": "10 Test Road",
+    "street_locality": "Synthetic Locality",
+    "city": "Hyderabad",
+    "state": "Telangana",
+    "postal_code": "500001",
+}
+
+
+def _review_and_confirm(state, prefix):
+    state["delivery_address"] = SYNTHETIC_DELIVERY_ADDRESS
+    with patch(
+        "src.agents.tools.cart._fetch_menu_items_for_tenant",
+        return_value=(menu_response().json.return_value["items"], None),
+    ):
+        state = run_tool(state, "confirm_order", {}, f"{prefix}-review")
+    assert state["order_confirmation_pending"] is True
+    state["messages"] = [HumanMessage(content="yes")]
+    return state
 
 
 def _create_authenticated_user(request):
@@ -225,10 +258,7 @@ def test_ai_place_order_success_clears_persistent_cart(request):
         make_cart(2),
     )
 
-    state["order_confirmation_pending"] = True
-    state["messages"] = [
-        HumanMessage(content="yes"),
-    ]
+    state = _review_and_confirm(state, "ai-place-success")
 
     _persist_state_cart(state)
 
@@ -275,6 +305,7 @@ def test_ai_place_order_success_clears_persistent_cart(request):
         assert order_history.status == "confirmed"
         assert order_history.subdomain == "test"
         assert order_history.total_items == 2
+        assert json.loads(order_history.delivery_address_json)["phone"] == "+919876543210"
 
     history_response = client.get(
         "/api/orders",
@@ -295,10 +326,7 @@ def test_ai_place_order_failure_preserves_persistent_cart(request):
         make_cart(2),
     )
 
-    state["order_confirmation_pending"] = True
-    state["messages"] = [
-        HumanMessage(content="yes"),
-    ]
+    state = _review_and_confirm(state, "ai-place-failure")
 
     _persist_state_cart(state)
 
@@ -329,8 +357,7 @@ def test_ai_place_order_failure_preserves_persistent_cart(request):
 def test_ai_checkout_retry_reuses_intent_and_persists_one_order(request):
     user_id, _ = _create_authenticated_user(request)
     state = _authenticated_state(user_id, make_cart(2))
-    state["order_confirmation_pending"] = True
-    state["messages"] = [HumanMessage(content="yes")]
+    state = _review_and_confirm(state, "ai-place-retry")
     _persist_state_cart(state)
 
     response = Mock()

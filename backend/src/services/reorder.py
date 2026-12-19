@@ -4,14 +4,14 @@ import json
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from src.agents.tools.cart import (
     _fetch_menu_items_for_tenant,
     _valid_price,
     _valid_quantity,
 )
-from src.db.models import CartItem, OrderHistory
+from src.db.models import Cart, CartItem, OrderHistory
 from src.services.ordering_intelligence import is_menu_item_available
 from src.services.cart import get_or_create_cart
 
@@ -267,12 +267,34 @@ def add_reorder_items_to_cart(
     prices are therefore never written into the cart.
     """
 
-    cart = get_or_create_cart(
-        db,
-        user_id=user_id,
-        restaurant_name=restaurant_name,
-        subdomain=subdomain,
-    )
+    # Serialize duplicate reorder requests against the owning cart row.
+    try:
+        cart = db.scalar(
+            select(Cart)
+            .options(selectinload(Cart.items))
+            .where(Cart.user_id == user_id)
+            .with_for_update()
+        )
+    except AttributeError:
+        cart = None
+    if cart is None:
+        cart = get_or_create_cart(
+            db,
+            user_id=user_id,
+            restaurant_name=restaurant_name,
+            subdomain=subdomain,
+        )
+    elif (
+        cart.restaurant_name != restaurant_name
+        or cart.subdomain != subdomain
+    ):
+        if cart.items:
+            raise ValueError(
+                "Your cart belongs to another restaurant. "
+                "Please clear the existing cart before switching restaurants."
+            )
+        cart.restaurant_name = restaurant_name
+        cart.subdomain = subdomain
 
     existing_by_key = {
         item.item_key: item

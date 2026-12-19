@@ -113,6 +113,39 @@ def test_add_to_cart_merges_same_unit():
     assert cart.items[0].units[0].quantity == 5
 
 
+def test_add_to_cart_accepts_maximum_quantity_and_rejects_accumulation_above_it():
+    menu_item = {
+        "id": "1",
+        "title": "Pizza",
+        "base_price": 250,
+        "variations": [],
+    }
+    cart = add_to_cart(Cart(items=[]), menu_item, 99, None)
+    assert cart.items[0].units[0].quantity == 99
+
+    with pytest.raises(ValueError, match="cannot exceed 99"):
+        add_to_cart(cart, menu_item, 1, None)
+
+    assert cart.items[0].units[0].quantity == 99
+
+
+def test_legacy_cart_line_above_limit_can_be_decreased_or_removed():
+    menu_item = {
+        "id": "1",
+        "title": "Pizza",
+        "base_price": 250,
+        "variations": [],
+    }
+    cart = add_to_cart(Cart(items=[]), menu_item, 99, None)
+    legacy_line = cart.model_copy(deep=True)
+    legacy_line.items[0].units[0].quantity = 101
+
+    decreased = remove_from_cart(legacy_line, "1", "Pizza", 1, None)
+    assert decreased.items[0].units[0].quantity == 100
+    removed = remove_from_cart(legacy_line, "1", "Pizza", 101, None)
+    assert removed.items == []
+
+
 def test_remove_from_cart_removes_requested_quantity():
     menu_item = {
         "id": "1",

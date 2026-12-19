@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import base64
+import binascii
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -32,20 +36,58 @@ from functools import lru_cache
 
 MENU_SCHEMA = "menu_backend"
 _SUPABASE_HOST_SUFFIXES = (".supabase.com", ".supabase.co")
-_SECURE_SSL_MODES = {"require", "verify-ca", "verify-full"}
+_SUPABASE_CA_CERT_PATH = (
+    Path(__file__).resolve().parent
+    / "certs"
+    / "supabase-root-ca-2021.crt"
+)
+_SUPABASE_CA_SHA256 = "807025AD50D4ED219D2C9C7D299C004F824EB00CF7F65AFEF607D07B72E6CAFA"
+_PEM_CERTIFICATE = re.compile(
+    rb"-----BEGIN CERTIFICATE-----\s*(.*?)\s*-----END CERTIFICATE-----",
+    re.DOTALL,
+)
+
+
+def _validate_supabase_ca_certificate(certificate_path: Path = _SUPABASE_CA_CERT_PATH) -> Path:
+    """Require the same fingerprint-pinned public root CA as the AI backend."""
+    try:
+        certificate_data = certificate_path.read_bytes()
+    except OSError:
+        raise RuntimeError("The Supabase root CA certificate is missing or unreadable.") from None
+
+    certificates = _PEM_CERTIFICATE.findall(certificate_data)
+    if len(certificates) != 1:
+        raise RuntimeError("The Supabase root CA certificate file is invalid.")
+    try:
+        encoded = re.sub(rb"\s+", b"", certificates[0])
+        certificate_der = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise RuntimeError("The Supabase root CA certificate file is invalid.") from None
+    if hashlib.sha256(certificate_der).hexdigest().upper() != _SUPABASE_CA_SHA256:
+        raise RuntimeError("The Supabase root CA certificate does not match the verified certificate.")
+    return certificate_path.resolve()
 
 
 def normalize_database_url(url: str) -> str:
-    """Select psycopg and require TLS for hosted Supabase PostgreSQL URLs."""
+    """Select psycopg and verify Supabase TLS chain and hostname strictly."""
     parsed = make_url(url)
     if parsed.drivername in {"postgres", "postgresql"}:
         parsed = parsed.set(drivername="postgresql+psycopg")
     host = (parsed.host or "").casefold()
     if host.endswith(_SUPABASE_HOST_SUFFIXES):
-        sslmode = str(parsed.query.get("sslmode", "")).casefold()
-        if sslmode not in _SECURE_SSL_MODES:
-            parsed = parsed.update_query_dict({"sslmode": "require"})
+        certificate_path = _validate_supabase_ca_certificate()
+        parsed = parsed.update_query_dict(
+            {"sslmode": "verify-full", "sslrootcert": str(certificate_path)}
+        )
     return parsed.render_as_string(hide_password=False)
+
+
+def redact_database_url(url: str) -> str:
+    """Return a diagnostic URL with both username and password removed."""
+    parsed = make_url(url)
+    return parsed.set(username="[redacted]", password="[redacted]").render_as_string(
+        hide_password=False
+    )
 
 
 class OrderBase(DeclarativeBase):
@@ -72,6 +114,7 @@ class MenuOrder(OrderBase):
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     subtotal: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    delivery_address_json: Mapped[str | None] = mapped_column(Text)
     cancellation_reason: Mapped[str | None] = mapped_column(String(255))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
@@ -229,6 +272,10 @@ class PostgresOrderRepository:
                     request_fingerprint=fingerprint,
                     status="confirmed",
                     subtotal=order["subtotal"],
+                    delivery_address_json=(
+                        json.dumps(order["delivery_address"], sort_keys=True, separators=(",", ":"))
+                        if order.get("delivery_address") is not None else None
+                    ),
                 )
                 record.items = [
                     MenuOrderItem(

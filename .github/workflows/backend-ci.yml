@@ -109,11 +109,14 @@ jobs:
           tests/test_reorder_safety_unit.py
           tests/test_reorder_agent_tool.py
           tests/test_personalization_prompt.py -q
-      - name: Run order status unit tests
-        run: uv run pytest tests/test_order_status.py -q
+      - name: Run order status and OTP delivery unit tests
+        run: uv run pytest tests/test_order_status.py tests/test_verification_delivery.py -q
 
       - name: Run authenticated checkout persistence tests
         run: uv run pytest tests/test_authenticated_checkout.py -q
+
+      - name: Run restaurant favorites and verified review tests
+        run: uv run pytest tests/test_customer_engagement_api.py -q
 
       - name: Run authenticated AI cart persistence tests
         run: uv run pytest tests/test_ai_cart_persistence.py -q
@@ -121,7 +124,10 @@ jobs:
       - name: Run in-process order lifecycle integration
         run: uv run pytest tests/test_order_lifecycle_integration.py -q
       - name: Run database safety tests
-        run: uv run pytest tests/test_db_test_safety.py -q
+        run: >-
+          uv run pytest tests/test_db_test_safety.py
+          tests/test_auth_concurrency_guards.py
+          tests/test_cart_validation_unit.py -q
 
       - name: Run ordering intelligence and reorder persistence tests
         run: >-

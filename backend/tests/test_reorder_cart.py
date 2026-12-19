@@ -1,6 +1,8 @@
 ﻿"""Tests for authenticated reorder-to-cart behavior."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -131,6 +133,60 @@ def test_reorder_populates_persistent_cart_with_current_price(monkeypatch):
         assert float(cart.items[0].unit_price) == 220.0
     finally:
         db.close()
+
+
+def test_concurrent_reorder_requests_set_quantity_once():
+    user_id, _token = signup_and_login()
+
+    db = SessionLocal()
+    try:
+        cart = Cart(
+            user_id=user_id,
+            restaurant_name="Test Restaurant",
+            subdomain="test",
+        )
+        db.add(cart)
+        db.commit()
+    finally:
+        db.close()
+
+    item = {
+        "item_key": "item-001|no_variant",
+        "item_id": "item-001",
+        "title": "Chicken Biryani",
+        "quantity": 2,
+        "unit_price": 220.0,
+        "variation_id": None,
+        "variation_name": None,
+        "variation_price": None,
+        "base_price": 220.0,
+        "variation": None,
+    }
+    barrier = Barrier(2)
+
+    def reorder_once(_worker):
+        barrier.wait()
+        with SessionLocal() as worker_db:
+            from src.services.reorder import add_reorder_items_to_cart
+            return add_reorder_items_to_cart(
+                worker_db,
+                user_id=user_id,
+                restaurant_name="Test Restaurant",
+                subdomain="test",
+                items=[item],
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(reorder_once, index) for index in range(2)]
+        carts = [future.result(timeout=30) for future in futures]
+
+    for cart in carts:
+        matching = [
+            line for line in cart.items
+            if line.item_key == "item-001|no_variant"
+        ]
+        assert len(matching) == 1
+        assert matching[0].quantity == 2
 
 
 def test_reorder_retry_is_idempotent_for_existing_cart_item(monkeypatch):

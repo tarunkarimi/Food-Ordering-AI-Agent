@@ -97,6 +97,13 @@ test("checkout rejects a successful HTTP response without confirmed order eviden
   await page.goto("/checkout");
   await expect(page.getByRole("heading", { name: "Review your order" })).toBeVisible();
   await expect(page.getByText(ITEM.title, { exact: false }).first()).toBeVisible();
+  await page.getByLabel("Recipient name").fill("Synthetic Recipient");
+  await page.getByLabel("Mobile number").fill("9876543210");
+  await page.getByLabel("House / building").fill("12 Test House");
+  await page.getByLabel("Street / locality").fill("Test Road");
+  await page.getByLabel("City").fill("Hyderabad");
+  await page.getByLabel("State").fill("Telangana");
+  await page.getByLabel("PIN code").fill("500001");
 
   await page.getByRole("button", { name: "Place order" }).click();
 

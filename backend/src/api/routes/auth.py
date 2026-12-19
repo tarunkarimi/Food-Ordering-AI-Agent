@@ -31,7 +31,8 @@ from src.services.login_throttle import (
     record_failed_login,
     reset_login_failures,
 )
-from src.services.verification import deliver_verification_code
+from src.services.verification import deliver_verification_code, validate_delivery_configuration
+from src.observability.logging import log_event
 
 
 logger = logging.getLogger(__name__)
@@ -82,13 +83,13 @@ def _deliver_otp_or_expire(
     db: Session,
     *,
     verification_code: UserVerificationCode,
-    user_id: int,
     channel: str,
     destination: str,
     code: str,
     purpose: str,
+    commit_failed_challenge: bool = True,
 ) -> None:
-    """Keep an undelivered code unusable and return a sanitized failure."""
+    """Keep a failed challenge unusable, or leave rollback to signup's transaction."""
     try:
         deliver_verification_code(
             channel=channel,
@@ -97,21 +98,55 @@ def _deliver_otp_or_expire(
             purpose=purpose,
         )
     except Exception as exc:
-        verification_code.verified_at = datetime.now(timezone.utc)
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-        logger.warning(
-            "OTP delivery failed for user_id=%s purpose=%s error_type=%s",
-            user_id,
-            purpose,
-            type(exc).__name__,
+        if commit_failed_challenge:
+            verification_code.verified_at = datetime.now(timezone.utc)
+            try:
+                db.commit()
+            except Exception as commit_exc:
+                try:
+                    db.rollback()
+                except Exception as rollback_exc:
+                    log_event(
+                        logger,
+                        "otp_failure_marker_rollback_failed",
+                        level=logging.ERROR,
+                        error_type=type(rollback_exc).__name__,
+                    )
+                log_event(
+                    logger,
+                    "otp_failure_marker_commit_failed",
+                    level=logging.ERROR,
+                    purpose=purpose,
+                    error_type=type(commit_exc).__name__,
+                )
+        log_event(
+            logger,
+            "otp_delivery_failed",
+            level=logging.WARNING,
+            channel=channel,
+            purpose=purpose,
+            error_type=type(exc).__name__,
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to deliver verification code. Please try again.",
         ) from exc
+
+
+def _rollback_signup_transaction(db: Session, *, stage: str) -> bool:
+    """Roll back uncommitted signup rows and record rollback failures safely."""
+    try:
+        db.rollback()
+    except Exception as exc:
+        log_event(
+            logger,
+            "signup_rollback_failed",
+            level=logging.ERROR,
+            stage=stage,
+            error_type=type(exc).__name__,
+        )
+        return False
+    return True
 
 
 class SignupRequest(BaseModel):
@@ -439,6 +474,23 @@ def signup(
             ),
         )
 
+    verification_channel = "email" if email is not None else "phone"
+    try:
+        validate_delivery_configuration(verification_channel)
+    except Exception as exc:
+        log_event(
+            logger,
+            "otp_delivery_failed",
+            level=logging.WARNING,
+            stage="configuration",
+            channel=verification_channel,
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to deliver verification code. Please try again.",
+        ) from exc
+
     user = User(
         email=email,
         phone=phone,
@@ -448,36 +500,63 @@ def signup(
         is_active=True,
     )
 
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    verification_channel = "email" if user.email is not None else "phone"
     verification_destination = user.email or user.phone
     verification_now = datetime.now(timezone.utc)
     verification_otp = generate_otp()
 
-    verification_code = UserVerificationCode(
-        user_id=user.id,
-        channel=verification_channel,
-        purpose="signup",
-        code_hash=hash_otp(verification_otp),
-        expires_at=verification_now + timedelta(minutes=OTP_EXPIRY_MINUTES),
-        attempts=0,
-    )
+    smtp_delivery_returned = False
+    try:
+        # Keep both rows in one uncommitted transaction while the initial
+        # delivery runs. A delivery error can then roll back the new identity
+        # and challenge together instead of relying on compensating deletes.
+        db.add(user)
+        db.flush()
+        verification_code = UserVerificationCode(
+            user_id=user.id,
+            channel=verification_channel,
+            purpose="signup",
+            code_hash=hash_otp(verification_otp),
+            expires_at=verification_now + timedelta(minutes=OTP_EXPIRY_MINUTES),
+            attempts=0,
+        )
+        db.add(verification_code)
+        db.flush()
 
-    db.add(verification_code)
-    db.commit()
-
-    _deliver_otp_or_expire(
-        db,
-        verification_code=verification_code,
-        user_id=user.id,
-        channel=verification_channel,
-        destination=verification_destination,
-        code=verification_otp,
-        purpose="signup",
-    )
+        _deliver_otp_or_expire(
+            db,
+            verification_code=verification_code,
+            channel=verification_channel,
+            destination=verification_destination,
+            code=verification_otp,
+            purpose="signup",
+            commit_failed_challenge=False,
+        )
+        smtp_delivery_returned = True
+        db.commit()
+    except HTTPException:
+        if not _rollback_signup_transaction(db, stage="delivery"):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Unable to complete signup. Please try again.",
+            ) from None
+        raise
+    except Exception as exc:
+        stage = "commit_after_delivery" if smtp_delivery_returned else "signup_transaction"
+        rollback_succeeded = _rollback_signup_transaction(db, stage=stage)
+        log_event(
+            logger,
+            "signup_persistence_failed",
+            level=logging.ERROR,
+            stage=stage,
+            smtp_delivery_returned=smtp_delivery_returned,
+            error_type=type(exc).__name__,
+        )
+        if not rollback_succeeded:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Unable to complete signup. Please try again.",
+            ) from None
+        raise
 
     logger.info(
         "Created user account with id=%s and signup verification challenge",
@@ -713,7 +792,6 @@ def request_login_otp(
     _deliver_otp_or_expire(
         db,
         verification_code=verification_code,
-        user_id=user.id,
         channel=channel,
         destination=destination,
         code=otp,
@@ -1111,12 +1189,40 @@ def complete_password_reset(
 
     verification_code.verified_at = now
     user.password_hash = hash_password(request.new_password)
+    # A valid reset OTP proves control of the requested identity channel. Keep
+    # the channel's verified state in the same transaction as the password
+    # replacement so a successful reset can authenticate through that channel.
+    if channel == "email":
+        user.email_verified = True
+    else:
+        user.phone_verified = True
 
     db.query(UserSession).filter(
         UserSession.user_id == user.id,
         UserSession.revoked_at.is_(None),
     ).update({UserSession.revoked_at: now}, synchronize_session=False)
-    db.commit()
+    try:
+        db.commit()
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception as rollback_exc:
+            log_event(
+                logger,
+                "password_reset_rollback_failed",
+                level=logging.ERROR,
+                error_type=type(rollback_exc).__name__,
+            )
+        log_event(
+            logger,
+            "password_reset_persistence_failed",
+            level=logging.ERROR,
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to reset password. Please try again.",
+        ) from None
 
     logger.info("Password reset completed for user_id=%s via %s", user.id, channel)
     return PasswordResetResponse(message="Password reset successful. Please sign in with your new password.")
@@ -1230,7 +1336,6 @@ def request_verification_code(
     _deliver_otp_or_expire(
         db,
         verification_code=verification_code,
-        user_id=user.id,
         channel=request.channel,
         destination=destination,
         code=otp,

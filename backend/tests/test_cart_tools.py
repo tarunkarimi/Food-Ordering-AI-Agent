@@ -97,6 +97,26 @@ def menu_response(items=None):
     return response
 
 
+def prepare_confirmed_order(state, *, tool_id="review-order"):
+    state["user_id"] = 77
+    state["delivery_address"] = {
+        "recipient_name": "Synthetic Customer",
+        "phone": "+919876543210",
+        "house_building": "10 Test Road",
+        "street_locality": "Synthetic Locality",
+        "city": "Hyderabad",
+        "state": "Telangana",
+        "postal_code": "500001",
+    }
+    with patch(
+        "src.agents.tools.cart._fetch_menu_items_for_tenant",
+        return_value=(menu_response().json.return_value["items"], None),
+    ):
+        state = run_tool(state, "confirm_order", {}, tool_id)
+    state["messages"] = [HumanMessage(content="yes")]
+    return state
+
+
 def variation_menu_response():
     return menu_response(
         items=[
@@ -344,6 +364,31 @@ def test_add_cart_uses_authoritative_large_variation_price():
     assert unit.variation.id == "large"
     assert unit.variation.name == "Large"
     assert unit.variation.price == "280"
+
+
+def test_ai_add_cart_rejects_line_total_above_99_without_changing_cart():
+    state = make_state(make_cart(quantity=99))
+
+    with patch(
+        "src.agents.tools.cart.requests.get",
+        return_value=menu_response(),
+    ):
+        result = run_tool(
+            state,
+            "add_cart",
+            {
+                "item_id": "item-001",
+                "title": "Chicken Biryani",
+                "new_item": {
+                    "key": "item-001|no_variant",
+                    "quantity": 1,
+                    "base_price": 220.0,
+                },
+            },
+            "test-ai-cart-quantity-limit",
+        )
+
+    assert result["cart"].items[0].units[0].quantity == 99
 
 
 def test_add_cart_requires_variation_for_multi_variation_item():
@@ -747,19 +792,19 @@ def test_place_order_rejects_invalid_cart_without_checkout(cart, expected_messag
 
 def test_place_order_does_not_clear_cart_without_a_valid_order_id():
     state = make_state(make_cart(2))
-    state.update(
-        {
-            "user_id": 77,
-            "order_confirmation_pending": True,
-            "messages": [HumanMessage(content="yes")],
-        }
-    )
+    state = prepare_confirmed_order(state)
 
-    with patch(
-        "src.agents.tools.cart._place_order_with_outbox",
-        return_value=(
-            {"order_id": "   ", "status": "confirmed", "subtotal": 440.0},
-            2,
+    with (
+        patch(
+            "src.agents.tools.cart._fetch_menu_items_for_tenant",
+            return_value=(menu_response().json.return_value["items"], None),
+        ),
+        patch(
+            "src.agents.tools.cart._place_order_with_outbox",
+            return_value=(
+                {"order_id": "   ", "status": "confirmed", "subtotal": 440.0},
+                2,
+            ),
         ),
     ):
         result = run_tool(state, "place_order", {}, "test-invalid-order-id")

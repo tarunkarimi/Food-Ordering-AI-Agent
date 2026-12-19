@@ -5,12 +5,18 @@ import logging
 import re
 
 from fastapi import APIRouter, Depends, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from src.agents.tools.cart import _fetch_menu_items, _valid_price, _valid_quantity
+from src.agents.tools.cart import (
+    MAX_CART_LINE_QUANTITY,
+    _fetch_menu_items,
+    _valid_price,
+    _valid_quantity,
+)
 from src.agents.tools.order import cancel_order
 from src.api.dependencies import AuthenticatedSession, get_current_session
+from src.api.schemas.delivery_address import DeliveryAddress
 from src.configs.config import config
 from src.db.database import get_db
 from src.services.cart import (
@@ -53,7 +59,7 @@ class CartItemRequest(BaseModel):
     subdomain: str = Field(min_length=1, max_length=255)
     item_id: str = Field(min_length=1, max_length=255)
     title: str = Field(min_length=1, max_length=500)
-    quantity: int = Field(gt=0)
+    quantity: int = Field(strict=True, gt=0, le=MAX_CART_LINE_QUANTITY)
     variation_id: str | None = Field(default=None, max_length=255)
 
 
@@ -62,15 +68,18 @@ class CartItemUpdateRequest(BaseModel):
     subdomain: str = Field(min_length=1, max_length=255)
     item_id: str = Field(min_length=1, max_length=255)
     title: str = Field(min_length=1, max_length=500)
-    quantity: int = Field(gt=0)
+    quantity: int = Field(strict=True, gt=0, le=MAX_CART_LINE_QUANTITY)
     variation_id: str | None = Field(default=None, max_length=255)
 
 
 class CartCheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     confirm: bool = Field(
         ...,
         description="Explicit customer confirmation to place the order.",
     )
+    delivery_address: DeliveryAddress
 
 
 def _find_menu_item(items, *, item_id: str, title: str):
@@ -490,6 +499,11 @@ def update_authenticated_cart_item(
             status_code=404,
             detail=str(exc),
         ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        ) from exc
 
     return _serialize_cart(cart)
 
@@ -555,12 +569,21 @@ def checkout_authenticated_cart(
     ):
         raise HTTPException(status_code=400, detail="A valid checkout idempotency key is required.")
 
+    delivery_address = request.delivery_address.model_dump(mode="json")
     existing_operation = get_order_operation(
         db, user_id=auth.user.id, idempotency_key=idempotency_key,
     )
     creating_intent = existing_operation is None
     if existing_operation is not None and existing_operation.operation_type != "checkout":
         raise HTTPException(status_code=409, detail="Checkout key conflicts with another order operation.")
+    if existing_operation is not None:
+        try:
+            original_request = json.loads(existing_operation.request_json)
+        except (TypeError, ValueError):
+            original_request = {}
+        original_address = original_request.get("delivery_address")
+        if original_address is not None and original_address != delivery_address:
+            raise HTTPException(status_code=409, detail="This checkout key belongs to a different delivery address. Start a new checkout.")
     if existing_operation is not None and existing_operation.status == "completed":
         completed_cart = get_cart(db, user_id=auth.user.id)
         if completed_cart is not None and completed_cart.items:
@@ -589,8 +612,9 @@ def checkout_authenticated_cart(
 
     cart_selection = _cart_checkout_selection(cart)
 
+    checkout_selection = {"selection": cart_selection, "delivery_address": delivery_address}
     if existing_operation is not None and cart_selection is not None:
-        if existing_operation.request_fingerprint != fingerprint(cart_selection):
+        if existing_operation.request_fingerprint != fingerprint(checkout_selection):
             raise HTTPException(status_code=409, detail="The checkout key belongs to a different cart. Start a new checkout.")
 
     operation = existing_operation
@@ -608,8 +632,8 @@ def checkout_authenticated_cart(
                 idempotency_key=idempotency_key,
                 order_id=None,
                 subdomain=cart.subdomain,
-                payload={"_phase": "intent", "selection": cart_selection},
-                fingerprint_payload=cart_selection,
+                payload={"_phase": "intent", "selection": cart_selection, "delivery_address": delivery_address},
+                fingerprint_payload=checkout_selection,
             )
         except OperationConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -646,6 +670,7 @@ def checkout_authenticated_cart(
             "subdomain": cart.subdomain,
             "user_id": str(auth.user.id),
             "items": order_items,
+            "delivery_address": delivery_address,
         }
         update_operation_request(db, operation, payload=payload)
 
@@ -736,9 +761,13 @@ def checkout_authenticated_cart(
             subtotal=float(subtotal),
             total_items=total_items,
             items=order_items,
+            delivery_address=delivery_address,
         )
         current_cart = get_cart(db, user_id=auth.user.id)
-        if fingerprint(_cart_checkout_selection(current_cart) or {}) == operation.request_fingerprint:
+        if fingerprint({
+            "selection": _cart_checkout_selection(current_cart),
+            "delivery_address": delivery_address,
+        }) == operation.request_fingerprint:
             clear_cart(db, user_id=auth.user.id, commit=False)
             response_body["cart"] = {
                 "id": current_cart.id if current_cart else None,

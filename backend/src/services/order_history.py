@@ -20,6 +20,7 @@ def create_order_history(
     subtotal: float,
     total_items: int,
     items: list[dict[str, Any]],
+    delivery_address: dict[str, Any] | None = None,
 ) -> OrderHistory:
     existing = db.scalar(
         select(OrderHistory).where(
@@ -41,6 +42,10 @@ def create_order_history(
         subtotal=subtotal,
         total_items=total_items,
         items_json=json.dumps(items),
+        delivery_address_json=(
+            json.dumps(delivery_address, sort_keys=True, separators=(",", ":"))
+            if delivery_address is not None else None
+        ),
     )
 
     db.add(order)

@@ -2,9 +2,10 @@ import logging
 import hmac
 import json
 from math import isfinite
+import math
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -17,6 +18,8 @@ from order_storage import (
     get_order_repository,
     request_fingerprint,
 )
+from delivery_address import DeliveryAddress
+from catalog_storage import PostgresCatalogRepository, get_catalog_repository
 
 
 # ------------------------------------------------------------------
@@ -425,6 +428,7 @@ class OrderRequest(BaseModel):
     subdomain: str
     user_id: str = Field(min_length=1, max_length=128)
     items: list[OrderItemRequest] = Field(min_length=1)
+    delivery_address: DeliveryAddress
 
 
 def require_menu_service_key(
@@ -474,12 +478,15 @@ def _menu_item_is_available(item: dict[str, Any]) -> bool:
 # ------------------------------------------------------------------
 
 @app.get("/")
-def get_menu(subdomain: str = Query(...)):
+def get_menu(
+    subdomain: str = Query(...),
+    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
+):
     """
     Return the menu for a restaurant identified by its subdomain.
     """
 
-    menu = MENUS.get(subdomain)
+    menu = catalog_repository.get_restaurant(subdomain)
 
     if menu is None:
         logger.warning(
@@ -505,14 +512,274 @@ def get_menu(subdomain: str = Query(...)):
     }
 
 
+@app.get("/cities")
+def get_cities(
+    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
+):
+    """List cities represented in the restaurant catalog."""
+    cities = {}
+    for restaurant in catalog_repository.list_restaurants():
+        if restaurant.get("city"):
+            cities[restaurant["city"].casefold()] = {
+                "name": restaurant["city"],
+                "state": restaurant.get("state"),
+                "country": restaurant.get("country"),
+            }
+    return {"cities": sorted(cities.values(), key=lambda city: city["name"])}
+
+
+@app.get("/restaurants")
+def get_restaurants(
+    city: str | None = Query(default=None, max_length=160),
+    cuisine: str | None = Query(default=None, max_length=80),
+    locality: str | None = Query(default=None, max_length=180),
+    q: str | None = Query(default=None, max_length=160),
+    delivery: Literal["all", "available", "unavailable"] = Query(default="all"),
+    diet: Literal["all", "vegetarian", "non-vegetarian"] = Query(default="all"),
+    menu_price: Literal["all", "under-200", "200-400", "over-400"] = Query(default="all"),
+    min_rating: float | None = Query(default=None, ge=0, le=5),
+    sort: Literal["name", "rating", "delivery-time", "minimum-order"] = Query(default="name"),
+    offset: int = Query(default=0, ge=0, le=10000),
+    limit: int = Query(default=50, ge=1, le=100),
+    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
+):
+    """List and filter restaurants without mixing tenant-specific menu rows."""
+    all_rows = [
+        row for row in catalog_repository.list_restaurants()
+        if row.get("is_active", True)
+    ]
+    def build_facets(values: list[str]) -> list[dict[str, Any]]:
+        counts: dict[str, int] = {}
+        names: dict[str, str] = {}
+        for value in values:
+            normalized = value.strip().casefold()
+            if normalized:
+                names.setdefault(normalized, value.strip())
+                counts[normalized] = counts.get(normalized, 0) + 1
+        return [
+            {"name": names[key], "count": counts[key]}
+            for key in sorted(names, key=lambda value: names[value].casefold())
+        ]
+
+    cities = build_facets([row["city"] for row in all_rows if row.get("city")])
+    cuisines = build_facets([
+        cuisine_name
+        for row in all_rows
+        for cuisine_name in row.get("cuisine_types", [])
+        if cuisine_name
+    ])
+    localities = build_facets([row["locality"] for row in all_rows if row.get("locality")])
+    rows = all_rows
+    needle = (q or "").strip().casefold()
+    city_filter = (city or "").strip().casefold()
+    cuisine_filter = (cuisine or "").strip().casefold()
+    locality_filter = (locality or "").strip().casefold()
+    if city_filter:
+        rows = [row for row in rows if (row.get("city") or "").casefold() == city_filter]
+    if cuisine_filter:
+        rows = [row for row in rows if any(cuisine_filter in value.casefold() for value in row.get("cuisine_types", []))]
+    if locality_filter:
+        rows = [row for row in rows if locality_filter in (row.get("locality") or "").casefold()]
+    if delivery == "available":
+        rows = [row for row in rows if row.get("delivery_available") is True]
+    elif delivery == "unavailable":
+        rows = [row for row in rows if row.get("delivery_available") is False]
+    if diet != "all":
+        wanted_vegetarian = diet == "vegetarian"
+        rows = [row for row in rows if any(
+            item.get("is_vegetarian") is wanted_vegetarian
+            and _menu_item_is_available(item)
+            for item in row.get("items", [])
+        )]
+    if menu_price != "all":
+        def item_price(item: dict) -> float | None:
+            try:
+                value = float(item.get("base_price"))
+            except (TypeError, ValueError):
+                return None
+            return value if math.isfinite(value) and value >= 0 else None
+
+        def price_matches(item: dict) -> bool:
+            value = item_price(item)
+            if value is None or not _menu_item_is_available(item):
+                return False
+            if menu_price == "under-200":
+                return value < 200
+            if menu_price == "200-400":
+                return 200 <= value <= 400
+            return value > 400
+
+        rows = [row for row in rows if any(
+            price_matches(item) for item in row.get("items", [])
+        )]
+    if min_rating is not None:
+        rows = [
+            row for row in rows
+            if row.get("average_rating") is not None
+            and row["average_rating"] >= min_rating
+        ]
+    if needle:
+        rows = [row for row in rows if needle in row["restaurant_name"].casefold()
+                or needle in (row.get("locality") or "").casefold()
+                or needle in (row.get("city") or "").casefold()
+                or needle in (row.get("state") or "").casefold()
+                or needle in (row.get("country") or "").casefold()
+                or any(needle in value.casefold() for value in row.get("cuisine_types", []))
+                or any(
+                    needle in str(item.get(field, "")).casefold()
+                    for item in row["items"]
+                    for field in ("title", "category", "description", "ingredients")
+                )]
+    if sort == "rating":
+        rows.sort(key=lambda row: (
+            row.get("average_rating") is None,
+            -(row.get("average_rating") or 0),
+            row["restaurant_name"].casefold(),
+        ))
+    elif sort == "delivery-time":
+        rows.sort(key=lambda row: (
+            row.get("delivery_estimate_minutes") is None,
+            row.get("delivery_estimate_minutes") or 0,
+            row["restaurant_name"].casefold(),
+        ))
+    elif sort == "minimum-order":
+        rows.sort(key=lambda row: (
+            row.get("minimum_order_value") is None,
+            row.get("minimum_order_value") or 0,
+            row["restaurant_name"].casefold(),
+        ))
+    else:
+        rows.sort(key=lambda row: row["restaurant_name"].casefold())
+    total = len(rows)
+    page = rows[offset:offset + limit]
+    restaurants = []
+    for menu in page:
+        available_items = [
+            item for item in menu["items"] if _menu_item_is_available(item)
+        ]
+        prices = []
+        for item in available_items:
+            try:
+                price = float(item.get("base_price"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(price) and price >= 0:
+                prices.append(price)
+        restaurants.append({
+            "subdomain": menu["subdomain"],
+            "name": menu["restaurant_name"],
+            "item_count": len(menu["items"]),
+            "available_item_count": len(available_items),
+            "description": menu.get("description"),
+            "cuisine_types": menu.get("cuisine_types", []),
+            "address": menu.get("address"),
+            "locality": menu.get("locality"),
+            "city": menu.get("city"),
+            "state": menu.get("state"),
+            "country": menu.get("country"),
+            "postal_code": menu.get("postal_code"),
+            "latitude": menu.get("latitude"),
+            "longitude": menu.get("longitude"),
+            "source_url": menu.get("source_url"),
+            "coordinate_source_url": menu.get("coordinate_source_url"),
+            "listing_type": menu.get("listing_type"),
+            "average_rating": menu.get("average_rating"),
+            "delivery_estimate_minutes": menu.get("delivery_estimate_minutes"),
+            "minimum_order_value": menu.get("minimum_order_value"),
+            "delivery_available": menu.get("delivery_available"),
+            "menu_price_min": min(prices) if prices else None,
+            "menu_price_max": max(prices) if prices else None,
+            "vegetarian_available": any(item.get("is_vegetarian") is True for item in available_items),
+            "non_vegetarian_available": any(item.get("is_vegetarian") is False for item in available_items),
+            "searchable_dishes": [item.get("title", "") for item in menu["items"]],
+            "searchable_menu_terms": list(dict.fromkeys(
+                str(item[field]).strip()
+                for item in menu["items"]
+                for field in ("category", "ingredients")
+                if item.get(field)
+            )),
+        })
+    return {
+        "restaurants": restaurants,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "facets": {"cities": cities, "cuisines": cuisines, "localities": localities},
+    }
+
+
+@app.get("/restaurants/{subdomain}")
+def get_restaurant(
+    subdomain: str,
+    category: str | None = Query(default=None, max_length=160),
+    q: str | None = Query(default=None, max_length=160),
+    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
+):
+    """Return a PostgreSQL restaurant record and its real menu catalog."""
+    menu = catalog_repository.get_restaurant(subdomain)
+    if menu is None or not menu.get("is_active", True):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Restaurant '{subdomain}' not found",
+        )
+
+    items = menu["items"]
+    if category:
+        items = [item for item in items if (item.get("category") or "").casefold() == category.strip().casefold()]
+    if q:
+        needle = q.strip().casefold()
+        items = [item for item in items if any(
+            needle in str(item.get(field, "")).casefold()
+            for field in ("title", "description", "category", "ingredients")
+        )]
+    categories = list(dict.fromkeys(
+        item.get("category")
+        for item in items
+        if isinstance(item.get("category"), str) and item["category"].strip()
+    ))
+    return {
+        "subdomain": subdomain,
+        "name": menu["restaurant_name"],
+        "item_count": len(items),
+        "total_item_count": len(menu["items"]),
+        "available_item_count": sum(
+            1 for item in items if _menu_item_is_available(item)
+        ),
+        "categories": categories,
+        "items": items,
+        "description": menu.get("description"),
+        "cuisine_types": menu.get("cuisine_types", []),
+        "address": menu.get("address"),
+        "locality": menu.get("locality"),
+        "city": menu.get("city"),
+        "state": menu.get("state"),
+        "country": menu.get("country"),
+        "postal_code": menu.get("postal_code"),
+        "latitude": menu.get("latitude"),
+        "longitude": menu.get("longitude"),
+        "source_url": menu.get("source_url"),
+        "coordinate_source_url": menu.get("coordinate_source_url"),
+        "listing_type": menu.get("listing_type"),
+        "average_rating": menu.get("average_rating"),
+        "delivery_estimate_minutes": menu.get("delivery_estimate_minutes"),
+        "minimum_order_value": menu.get("minimum_order_value"),
+        "delivery_available": menu.get("delivery_available"),
+    }
+
+
 # ------------------------------------------------------------------
 # Health
 # ------------------------------------------------------------------
 
 @app.get("/health")
-def health_check(repository: OrderRepository = Depends(get_order_repository)):
+def health_check(
+    repository: OrderRepository = Depends(get_order_repository),
+    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
+):
     try:
         repository.health()
+        if not catalog_repository.health():
+            raise HTTPException(status_code=503, detail="Restaurant catalog is unavailable.")
     except OrderStorageUnavailable as exc:
         raise HTTPException(status_code=503, detail="Order storage is unavailable.") from exc
     return {
@@ -534,6 +801,7 @@ def create_order(
     order: OrderRequest,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     repository: OrderRepository = Depends(get_order_repository),
+    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
 ):
     """
     Validate an order against the current menu and persist it
@@ -573,7 +841,7 @@ def create_order(
         len(order.items),
     )
 
-    menu = MENUS.get(order.subdomain)
+    menu = catalog_repository.get_restaurant(order.subdomain)
 
     if menu is None or menu["restaurant_name"] != order.restaurant_name:
         logger.warning(
@@ -931,6 +1199,7 @@ def create_order(
             "request_fingerprint": fingerprint,
             "items": confirmed_items,
             "subtotal": round(subtotal, 2),
+            "delivery_address": order.delivery_address.model_dump(mode="json"),
         })
     except IdempotencyConflict as exc:
         _log_order_event("order.idempotency_conflict", level=logging.WARNING)

@@ -6,6 +6,7 @@ from src.api.routes.ai_memory import router as ai_memory_router
 from src.api.routes.auth import router as auth_router
 from src.api.routes.cart import router as cart_router
 from src.api.routes.chats import router as chat_router
+from src.api.routes.customer_engagement import router as customer_engagement_router
 from src.api.routes.orders import router as orders_router
 from src.api.routes.ordering_intelligence import (
     router as ordering_intelligence_router,
@@ -64,6 +65,12 @@ api_router.include_router(
     preferences_router,
     prefix="/api/preferences",
     tags=["preferences"],
+)
+
+api_router.include_router(
+    customer_engagement_router,
+    prefix="/api/restaurants",
+    tags=["customer-engagement"],
 )
 
 api_router.include_router(

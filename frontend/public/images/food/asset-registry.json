@@ -1,0 +1,7 @@
+[
+  {"dishId":"item-001","url":"/images/food/chicken-biryani.jpg","sha256":"bbba1ca70cadd83657cb3cf36d287f09354575c339f04831a21045a42204a7f3","source":"https://www.pexels.com/photo/delicious-indian-chicken-biryani-with-spicy-curry-28674660/","license":"Pexels license","alt":"Chicken biryani"},
+  {"dishId":"item-002","url":"/images/food/paneer-butter-masala.jpg","sha256":"94cd00305e2201e0cacebe968f9d76ba91a63a58dc2cea3bcc7dcbd6e3a35f1a","source":"https://www.pexels.com/photo/creamy-dish-in-white-ceramic-plate-11188417/","license":"Pexels license","alt":"Paneer butter masala"},
+  {"dishId":"item-003","url":"/images/food/masala-dosa.jpg","sha256":"ff2e34b91ee1714415555d1b3f8cd3596ce89786162c9ec9ef379b7ceb03d8ba","source":"https://www.pexels.com/photo/close-up-of-food-12392915/","license":"Pexels license","alt":"Masala dosa"},
+  {"dishId":"item-004","url":"/images/food/veg-fried-rice.jpg","sha256":"d298d687bce1f0bf6a7e730ea430e49d2c65fb37483546f0de5f7b2676956e49","source":"https://www.pexels.com/photo/delicious-plate-of-vegetable-fried-rice-garnished-36293910/","license":"Pexels license","alt":"Vegetable fried rice"},
+  {"dishId":"item-005","url":"/images/food/chicken-65.jpg","sha256":"0b5c319ab9abe96c112def2dbc257d6b98b5e04a5e72dccfeb5e70ddab9d9400","source":"https://www.pexels.com/photo/spicy-crispy-chicken-dish-with-herbs-and-chili-33869805/","license":"Pexels license","alt":"Chicken 65"}
+]

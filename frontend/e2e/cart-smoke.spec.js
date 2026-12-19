@@ -54,6 +54,8 @@ test("authenticated user can add, retain, and remove a menu item", async ({
   const intercepted = new Set();
   const cartRequests = [];
   const stateSessions = [];
+  let failNextAdd = false;
+  let dropNextAdd = false;
 
   await page.addInitScript(
     ({ tokenKey, userKey, user }) => {
@@ -130,6 +132,21 @@ test("authenticated user can add, retain, and remove a menu item", async ({
 
       const body = request.postDataJSON();
       cartRequests.push({ action, body });
+      if (isAdd && failNextAdd) {
+        failNextAdd = false;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Ordering service unavailable" }),
+        });
+        return;
+      }
+      if (isAdd && dropNextAdd) {
+        dropNextAdd = false;
+        await route.abort("failed");
+        return;
+      }
       const sessionCart = mockCart.get(body.session_id) || new Map();
       const cartKey = `${body.item_id}|${body.variation_id || "no_variant"}`;
       const current = sessionCart.get(cartKey);
@@ -169,6 +186,19 @@ test("authenticated user can add, retain, and remove a menu item", async ({
       return;
     }
 
+    if (pathname.endsWith("/api/chats/cart/clear") && request.method() === "POST") {
+      intercepted.add("cart-clear");
+      const body = request.postDataJSON();
+      cartRequests.push({ action: "cart-clear", body });
+      mockCart.set(body.session_id, new Map());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ success: true }),
+      });
+      return;
+    }
+
     if (pathname.includes("/api/")) {
       unexpectedRequests.push(`${request.method()} ${pathname}`);
       await route.fulfill({
@@ -196,12 +226,29 @@ test("authenticated user can add, retain, and remove a menu item", async ({
   await expect(page.getByRole("heading", { name: MENU_ITEM.title })).toBeVisible();
 
   const menuItem = page.getByRole("article").filter({ hasText: MENU_ITEM.title });
+  failNextAdd = true;
+  const addButton = menuItem.getByRole("button", { name: "Add" });
+  await addButton.click();
+  await expect(menuItem.getByRole("button", { name: "Adding to cart" })).toBeDisabled();
+  await menuItem.getByRole("button", { name: "Adding to cart" }).evaluate((button) => button.click());
+  await expect(page.getByRole("alert")).toContainText("Your cart is unchanged; please try again.");
+  await expect(page.getByRole("link", { name: /Cart, 0 items/ })).toBeVisible();
+  dropNextAdd = true;
   await menuItem.getByRole("button", { name: "Add" }).click();
+  await expect(page.getByRole("alert")).toContainText("We couldn't reach the cart service.");
+  await expect(page.getByRole("link", { name: /Cart, 0 items/ })).toBeVisible();
+  await menuItem.getByRole("button", { name: "Add" }).click();
+  await expect(page.getByRole("status").filter({ hasText: `${MENU_ITEM.title} was added to your cart.` })).toBeVisible();
   await page.getByRole("link", { name: /Cart, 1 items/ }).click();
 
   const cartItem = page.locator(".cart-page-item").filter({ hasText: MENU_ITEM.title });
   await expect(cartItem).toBeVisible();
   await expect(cartItem.getByText("1", { exact: true })).toBeVisible();
+  await cartItem.getByRole("button", { name: `Increase quantity of ${MENU_ITEM.title}` }).click();
+  await expect(cartItem.locator(".cart-quantity-value")).toHaveText("2");
+  await expect(page.getByRole("status").filter({ hasText: `Quantity updated for ${MENU_ITEM.title}.` })).toBeVisible();
+  await cartItem.getByRole("button", { name: `Decrease quantity of ${MENU_ITEM.title}` }).click();
+  await expect(cartItem.locator(".cart-quantity-value")).toHaveText("1");
   await expect(
     page.getByRole("complementary").getByText("1 items", { exact: true }),
   ).toBeVisible();
@@ -214,6 +261,7 @@ test("authenticated user can add, retain, and remove a menu item", async ({
 
   await persistedItem.locator("button.delete-button").click();
   await expect(page.getByText("Your cart is empty", { exact: true })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: `${MENU_ITEM.title} was removed from your cart.` })).toBeVisible();
   await expect(
     page.getByRole("complementary").getByText("0 items", { exact: true }),
   ).toBeVisible();
@@ -246,14 +294,16 @@ test("authenticated user can add, retain, and remove a menu item", async ({
     .filter({ hasText: VARIANT_MENU_ITEM.title });
   await expect(persistedVariant).toBeVisible();
   await expect(persistedVariant.getByText("Large", { exact: true })).toBeVisible();
-  await persistedVariant.locator("button.delete-button").click();
+  await page.getByRole("button", { name: "Clear cart" }).click();
   await expect(page.getByText("Your cart is empty", { exact: true })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Your cart is now empty." })).toBeVisible();
   await page.reload();
   await expect(page.getByText("Your cart is empty", { exact: true })).toBeVisible();
 
   expect([...intercepted].sort()).toEqual([
     "auth",
     "cart-add",
+    "cart-clear",
     "cart-remove",
     "cart-state",
     "menu",
@@ -279,6 +329,54 @@ test("authenticated user can add, retain, and remove a menu item", async ({
       },
     },
     {
+      action: "cart-add",
+      body: {
+        session_id: stateSessions[0].sessionId,
+        restaurant_name: "Smoke Test Restaurant",
+        subdomain: "test",
+        item_id: MENU_ITEM.id,
+        title: MENU_ITEM.title,
+        quantity: 1,
+        variation_id: "no_variant",
+      },
+    },
+    {
+      action: "cart-add",
+      body: {
+        session_id: stateSessions[0].sessionId,
+        restaurant_name: "Smoke Test Restaurant",
+        subdomain: "test",
+        item_id: MENU_ITEM.id,
+        title: MENU_ITEM.title,
+        quantity: 1,
+        variation_id: "no_variant",
+      },
+    },
+    {
+      action: "cart-add",
+      body: {
+        session_id: stateSessions[0].sessionId,
+        restaurant_name: "Smoke Test Restaurant",
+        subdomain: "test",
+        item_id: MENU_ITEM.id,
+        title: MENU_ITEM.title,
+        quantity: 1,
+        variation_id: "no_variant",
+      },
+    },
+    {
+      action: "cart-remove",
+      body: {
+        session_id: stateSessions[0].sessionId,
+        restaurant_name: "Smoke Test Restaurant",
+        subdomain: "test",
+        item_id: MENU_ITEM.id,
+        title: MENU_ITEM.title,
+        quantity: 1,
+        variation_id: "no_variant",
+      },
+    },
+    {
       action: "cart-remove",
       body: {
         session_id: stateSessions[0].sessionId,
@@ -303,15 +401,11 @@ test("authenticated user can add, retain, and remove a menu item", async ({
       },
     },
     {
-      action: "cart-remove",
+      action: "cart-clear",
       body: {
         session_id: stateSessions[0].sessionId,
         restaurant_name: "Smoke Test Restaurant",
         subdomain: "test",
-        item_id: VARIANT_MENU_ITEM.id,
-        title: VARIANT_MENU_ITEM.title,
-        quantity: 1,
-        variation_id: "large",
       },
     },
   ]);

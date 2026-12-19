@@ -4,7 +4,7 @@ import src.agents.nodes.chatbot as chatbot_module
 
 
 def test_ai_request_timeout_is_configured():
-    assert chatbot_module._model.timeout == 30.0
+    assert chatbot_module._model.timeout == 60.0
 
 
 def test_ai_request_timeout_is_configurable():

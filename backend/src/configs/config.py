@@ -36,6 +36,17 @@ class Config(BaseSettings):
     # Local manual-testing controls.
     LOCAL_OTP_LOGGING: bool = False
 
+    # Email verification delivery. SMTP_SSL (implicit TLS) is used by the
+    # verification service; credentials remain optional until email is used.
+    SMTP_HOST: str | None = None
+    SMTP_PORT: int = Field(default=465, gt=0, le=65535)
+    SMTP_USERNAME: str | None = None
+    SMTP_PASSWORD: str | None = None
+    SMTP_FROM: str | None = None
+    TWILIO_ACCOUNT_SID: str | None = None
+    TWILIO_AUTH_TOKEN: str | None = None
+    TWILIO_FROM_NUMBER: str | None = None
+
     # Comma-separated frontend origins.
     FRONTEND_ORIGINS: str = "http://localhost:5173"
 

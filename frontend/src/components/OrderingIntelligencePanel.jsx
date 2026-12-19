@@ -9,7 +9,7 @@ import {
   Star,
 } from "lucide-react";
 
-const AI_API = import.meta.env.VITE_AI_API_URL || "";
+const AI_API = import.meta.env.DEV ? "" : (import.meta.env.VITE_AI_API_URL || "");
 const REQUEST_TIMEOUT_MS = 15000;
 
 async function fetchWithTimeout(url, options = {}) {

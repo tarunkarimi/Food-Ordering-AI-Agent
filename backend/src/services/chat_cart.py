@@ -3,7 +3,12 @@
 from typing import Optional
 
 from src.agents.state import Cart, CartItem, CartItemUnit, ItemVariation
-from src.agents.tools.cart import _valid_price, _valid_quantity
+from src.agents.tools.cart import (
+    MAX_CART_LINE_QUANTITY,
+    _valid_price,
+    _valid_quantity,
+    _valid_removal_quantity,
+)
 from src.services.ordering_intelligence import is_menu_item_available
 
 
@@ -56,7 +61,9 @@ def build_authoritative_unit(
     authoritative_price = menu_item.get("base_price")
 
     if not _valid_quantity(quantity):
-        raise ValueError("Quantity must be greater than zero.")
+        raise ValueError(
+            f"Quantity must be between 1 and {MAX_CART_LINE_QUANTITY}."
+        )
 
     if not _valid_price(authoritative_price):
         raise ValueError(
@@ -169,10 +176,15 @@ def add_to_cart(
         for existing_unit in existing_item.units:
             if existing_unit.key == new_unit.key:
                 unit_found = True
+                updated_quantity = existing_unit.quantity + quantity
+                if not _valid_quantity(updated_quantity):
+                    raise ValueError(
+                        f"A cart line cannot exceed {MAX_CART_LINE_QUANTITY} units."
+                    )
                 updated_units.append(
                     CartItemUnit(
                         key=existing_unit.key,
-                        quantity=existing_unit.quantity + quantity,
+                        quantity=updated_quantity,
                         base_price=new_unit.base_price,
                         variation=new_unit.variation,
                     )
@@ -211,6 +223,9 @@ def remove_from_cart(
     variation_id: Optional[str],
 ) -> Cart:
     """Remove quantity from a specific cart item/variation."""
+    if not _valid_removal_quantity(quantity):
+        raise ValueError("Quantity to remove must be a positive whole number.")
+
     selected_variation_id = (
         variation_id.strip()
         if variation_id

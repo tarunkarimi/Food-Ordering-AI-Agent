@@ -95,6 +95,10 @@ async function installAuthenticatedMocks(page, { reducedMotion = false, menu = M
       });
       return;
     }
+    if (path === "/menu-api/restaurants" && request.method() === "GET") {
+      await route.fulfill({ json: { restaurants: [], total: 0, offset: 0, limit: 100, facets: { cities: [], cuisines: [], localities: [] } } });
+      return;
+    }
     if (path === "/api/chats/state" && request.method() === "GET") {
       await route.fulfill({ json: { cart: { items: [] } } });
       return;

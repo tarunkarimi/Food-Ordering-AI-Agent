@@ -12,7 +12,8 @@ from typing import Any, Literal, Optional
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 from order_storage import (
     IdempotencyConflict,
     InsufficientInventory,
@@ -469,6 +470,23 @@ class OrderLifecycleRequest(BaseModel):
     target_status: str = Field(min_length=1, max_length=32)
     actor_user_id: str = Field(min_length=1, max_length=128)
     actor_role: Literal["customer", "restaurant_partner", "delivery_partner"]
+
+
+class SubstitutionProposalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=128)
+    actor_user_id: str = Field(min_length=1, max_length=128)
+    actor_role: Literal["restaurant_partner"] = "restaurant_partner"
+    substitute_item_id: str = Field(min_length=1, max_length=255)
+    quantity: int = Field(gt=0)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class SubstitutionDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=128)
+    approved: bool
+    note: str | None = Field(default=None, max_length=500)
 
 
 def require_menu_service_key(
@@ -1410,6 +1428,120 @@ def transition_order(
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found.")
     return order
+
+
+def _substitution_item(session, *, order_id: str, item_id: int, user_id: str, subdomain: str):
+    return session.execute(text("""
+        SELECT oi.*, o.status AS order_status, o.substitution_preference, o.subtotal AS order_subtotal,
+               o.final_total AS order_final_total, o.user_id AS order_user_id, o.subdomain AS order_subdomain
+        FROM menu_backend.order_items oi
+        JOIN menu_backend.orders o ON o.id=oi.order_id
+        WHERE oi.id=:item_id AND oi.order_id=:order_id AND o.user_id=:user_id AND o.subdomain=:subdomain
+        FOR UPDATE
+    """), {"item_id": item_id, "order_id": order_id, "user_id": user_id, "subdomain": subdomain}).mappings().first()
+
+
+def _adjust_tracked_stock(session, *, subdomain: str, item_id: str, delta: int, actor_user_id: str, reason: str) -> None:
+    inventory = session.execute(text("""
+        SELECT id, stock_quantity FROM menu_backend.inventory_items
+        WHERE restaurant_subdomain=:s AND item_id=:i AND track_inventory=true FOR UPDATE
+    """), {"s": subdomain, "i": item_id}).mappings().first()
+    if inventory is None:
+        return
+    quantity = int(inventory["stock_quantity"]) + delta
+    if quantity < 0:
+        raise InsufficientInventory("The proposed substitute does not have enough stock.")
+    session.execute(text("UPDATE menu_backend.inventory_items SET stock_quantity=:q, updated_at=now() WHERE id=:id"), {"q": quantity, "id": inventory["id"]})
+    session.execute(text("INSERT INTO menu_backend.inventory_adjustments (inventory_item_id,delta,resulting_quantity,reason,actor_user_id) VALUES (:id,:d,:q,:r,NULL)"), {"id": inventory["id"], "d": delta, "q": quantity, "r": reason})
+    if quantity == 0:
+        session.execute(text("UPDATE menu_backend.menu_items SET is_available=false WHERE id=:i AND restaurant_subdomain=:s"), {"i": item_id, "s": subdomain})
+    elif delta > 0:
+        session.execute(text("UPDATE menu_backend.menu_items SET is_available=true WHERE id=:i AND restaurant_subdomain=:s"), {"i": item_id, "s": subdomain})
+
+
+@app.get("/orders/{order_id}/substitutions", dependencies=[Depends(require_menu_service_key)])
+def list_substitutions(
+    order_id: str,
+    subdomain: str = Query(..., min_length=1),
+    user_id: str = Query(..., min_length=1, max_length=128),
+    repository: OrderRepository = Depends(get_order_repository),
+):
+    try:
+        order = repository.get_order(order_id, user_id=user_id, subdomain=subdomain)
+    except OrderStorageUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Order storage is temporarily unavailable.") from exc
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    return {"order_id": order_id, "substitution_preference": order["substitution_preference"], "items": [item for item in order["items"] if item.get("substitution_status") != "none"]}
+
+
+@app.post("/orders/{order_id}/substitutions/{item_id}/propose", dependencies=[Depends(require_menu_service_key)])
+def propose_substitution(
+    order_id: str,
+    item_id: int,
+    request: SubstitutionProposalRequest,
+    subdomain: str = Query(..., min_length=1),
+    repository: OrderRepository = Depends(get_order_repository),
+):
+    if request.actor_role != "restaurant_partner":
+        raise HTTPException(status_code=403, detail="Only the store can propose a substitute.")
+    try:
+        with repository.sessions() as session, session.begin():
+            item = _substitution_item(session, order_id=order_id, item_id=item_id, user_id=request.user_id, subdomain=subdomain)
+            if item is None:
+                raise HTTPException(status_code=404, detail="Order item not found.")
+            if item["order_status"] not in {"confirmed", "preparing"}:
+                raise HTTPException(status_code=409, detail="Substitutions are no longer allowed for this order.")
+            if item["substitution_preference"] == "reject":
+                raise HTTPException(status_code=409, detail="The customer does not allow substitutions.")
+            candidate = session.execute(text("SELECT id,title,price,is_available FROM menu_backend.menu_items WHERE id=:i AND restaurant_subdomain=:s"), {"i": request.substitute_item_id, "s": subdomain}).mappings().first()
+            if candidate is None or not candidate["is_available"]:
+                raise HTTPException(status_code=409, detail="The proposed substitute is unavailable.")
+            session.execute(text("""UPDATE menu_backend.order_items SET substitution_status='proposed', substitute_item_id=:si,
+                substitute_title=:st, substitute_quantity=:sq, substitute_unit_price=:sp, substitution_note=:n,
+                substitution_resolved_at=NULL WHERE id=:id"""), {"si": candidate["id"], "st": candidate["title"], "sq": request.quantity, "sp": candidate["price"], "n": request.note, "id": item_id})
+            session.flush()
+        return {"order_id": order_id, "item_id": item_id, "status": "proposed", "substitute_item_id": candidate["id"], "substitute_title": candidate["title"], "substitute_quantity": request.quantity, "substitute_unit_price": float(candidate["price"]), "note": request.note}
+    except InsufficientInventory as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Substitution storage is temporarily unavailable.") from exc
+
+
+@app.post("/orders/{order_id}/substitutions/{item_id}/decision", dependencies=[Depends(require_menu_service_key)])
+def decide_substitution(
+    order_id: str,
+    item_id: int,
+    request: SubstitutionDecisionRequest,
+    subdomain: str = Query(..., min_length=1),
+    repository: OrderRepository = Depends(get_order_repository),
+):
+    try:
+        with repository.sessions() as session, session.begin():
+            item = _substitution_item(session, order_id=order_id, item_id=item_id, user_id=request.user_id, subdomain=subdomain)
+            if item is None:
+                raise HTTPException(status_code=404, detail="Order item not found.")
+            if item["substitution_status"] != "proposed":
+                raise HTTPException(status_code=409, detail="This item has no pending substitution proposal.")
+            if not request.approved:
+                session.execute(text("UPDATE menu_backend.order_items SET substitution_status='rejected', substitution_note=:n, substitution_resolved_at=now() WHERE id=:id"), {"n": request.note or "Customer rejected substitute", "id": item_id})
+                return {"order_id": order_id, "item_id": item_id, "status": "rejected"}
+            if item["substitution_preference"] == "reject":
+                raise HTTPException(status_code=409, detail="The customer does not allow substitutions.")
+            _adjust_tracked_stock(session, subdomain=subdomain, item_id=item["substitute_item_id"], delta=-int(item["substitute_quantity"]), actor_user_id=request.user_id, reason=f"Approved substitution for {order_id}")
+            _adjust_tracked_stock(session, subdomain=subdomain, item_id=item["item_id"], delta=int(item["quantity"]), actor_user_id=request.user_id, reason=f"Original item release for {order_id}")
+            delta = (float(item["substitute_unit_price"]) * int(item["substitute_quantity"])) - (float(item["unit_price"]) * int(item["quantity"]))
+            session.execute(text("UPDATE menu_backend.orders SET subtotal=subtotal+:d, final_total=final_total+:d, updated_at=now() WHERE id=:id"), {"d": delta, "id": order_id})
+            session.execute(text("UPDATE menu_backend.order_items SET substitution_status='approved', substitution_note=:n, substitution_resolved_at=now() WHERE id=:id"), {"n": request.note or "Customer approved substitute", "id": item_id})
+            return {"order_id": order_id, "item_id": item_id, "status": "approved", "price_delta": round(delta, 2)}
+    except InsufficientInventory as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Substitution storage is temporarily unavailable.") from exc
 
 @app.delete(
     "/orders/{order_id}",

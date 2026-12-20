@@ -182,6 +182,13 @@ class MenuOrderItem(OrderBase):
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     unit_price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
     variation_json: Mapped[str | None] = mapped_column(Text)
+    substitution_status: Mapped[str] = mapped_column(String(20), nullable=False, default="none")
+    substitute_item_id: Mapped[str | None] = mapped_column(String(255))
+    substitute_title: Mapped[str | None] = mapped_column(String(500))
+    substitute_quantity: Mapped[int | None] = mapped_column(Integer)
+    substitute_unit_price: Mapped[float | None] = mapped_column(Numeric(12, 2))
+    substitution_note: Mapped[str | None] = mapped_column(String(500))
+    substitution_resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     order: Mapped[MenuOrder] = relationship(back_populates="items")
 
 
@@ -238,11 +245,14 @@ def serialize_order(order: MenuOrder) -> dict[str, Any]:
         "subdomain": order.subdomain,
         "items": [
             {
-                "item_id": item.item_id,
-                "title": item.title,
-                "quantity": item.quantity,
-                "base_price": float(item.unit_price),
+                "item_id": item.substitute_item_id if item.substitution_status == "approved" else item.item_id,
+                "title": item.substitute_title if item.substitution_status == "approved" else item.title,
+                "quantity": item.substitute_quantity if item.substitution_status == "approved" else item.quantity,
+                "base_price": float(item.substitute_unit_price if item.substitution_status == "approved" else item.unit_price),
                 "variation": json.loads(item.variation_json) if item.variation_json else None,
+                "original_item_id": item.item_id,
+                "substitution_status": item.substitution_status,
+                "substitution_note": item.substitution_note,
             }
             for item in order.items
         ],
@@ -592,17 +602,19 @@ class PostgresOrderRepository:
     def _restore_inventory(session, order: MenuOrder) -> None:
         """Return stock consumed by this order exactly once on cancellation/rejection."""
         for item in order.items:
+            item_id = item.substitute_item_id if item.substitution_status == "approved" else item.item_id
+            quantity_to_restore = item.substitute_quantity if item.substitution_status == "approved" else item.quantity
             inventory = session.execute(text("""
                 SELECT id, stock_quantity FROM menu_backend.inventory_items
                 WHERE restaurant_subdomain=:s AND item_id=:i AND track_inventory=true
                 FOR UPDATE
-            """), {"s": order.subdomain, "i": item.item_id}).mappings().first()
+            """), {"s": order.subdomain, "i": item_id}).mappings().first()
             if inventory is None:
                 continue
-            quantity = int(inventory["stock_quantity"]) + int(item.quantity)
+            quantity = int(inventory["stock_quantity"]) + int(quantity_to_restore)
             session.execute(text("UPDATE menu_backend.inventory_items SET stock_quantity=:q, updated_at=now() WHERE id=:id"), {"q": quantity, "id": inventory["id"]})
-            session.execute(text("INSERT INTO menu_backend.inventory_adjustments (inventory_item_id,delta,resulting_quantity,reason,actor_user_id) VALUES (:id,:d,:q,:r,:u)"), {"id": inventory["id"], "d": item.quantity, "q": quantity, "r": f"Order {order.id} cancellation release", "u": order.user_id})
-            session.execute(text("UPDATE menu_backend.menu_items SET is_available=true WHERE id=:i AND restaurant_subdomain=:s"), {"i": item.item_id, "s": order.subdomain})
+            session.execute(text("INSERT INTO menu_backend.inventory_adjustments (inventory_item_id,delta,resulting_quantity,reason,actor_user_id) VALUES (:id,:d,:q,:r,:u)"), {"id": inventory["id"], "d": quantity_to_restore, "q": quantity, "r": f"Order {order.id} cancellation release", "u": order.user_id})
+            session.execute(text("UPDATE menu_backend.menu_items SET is_available=true WHERE id=:i AND restaurant_subdomain=:s"), {"i": item_id, "s": order.subdomain})
 
 
 class IdempotencyConflict(Exception):

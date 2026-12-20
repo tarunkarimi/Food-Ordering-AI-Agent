@@ -1355,7 +1355,10 @@ function App({ authenticatedUser, onSignOut }) {
 
       const checkoutBody = {
         confirm: true,
-        delivery_address: deliveryAddress,
+        delivery_address: Object.fromEntries(
+          Object.entries(deliveryAddress).filter(([key]) => key !== "substitution_preference")
+        ),
+        substitution_preference: deliveryAddress.substitution_preference || "ask_customer",
       };
       if (appliedCoupon) checkoutBody.coupon_code = appliedCoupon;
       if (appliedLoyaltyPoints > 0) checkoutBody.loyalty_points = appliedLoyaltyPoints;

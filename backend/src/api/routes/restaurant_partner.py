@@ -330,6 +330,24 @@ def add_staff(subdomain: str, request: StaffInput, auth: AuthenticatedSession = 
     return {"user_id": user.id, "email": user.email, "role": request.role, "restaurant_subdomain": subdomain}
 
 
+@router.patch("/restaurants/{subdomain}/staff/{assignment_id}")
+def update_staff(subdomain: str, assignment_id: int, request: StaffInput, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="staff")
+    except PermissionError as exc: _forbidden(exc)
+    row = db.execute(text("UPDATE user_role_assignments SET role=:role WHERE id=:id AND restaurant_subdomain=:s AND role IN ('restaurant_manager','restaurant_menu_editor','restaurant_analyst') RETURNING id,role,user_id"), {"role": request.role, "id": assignment_id, "s": subdomain}).mappings().first()
+    if not row: raise HTTPException(status_code=404, detail="Staff assignment not found.")
+    db.commit(); return dict(row)
+
+
+@router.delete("/restaurants/{subdomain}/staff/{assignment_id}")
+def remove_staff(subdomain: str, assignment_id: int, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="staff")
+    except PermissionError as exc: _forbidden(exc)
+    result = db.execute(text("DELETE FROM user_role_assignments WHERE id=:id AND restaurant_subdomain=:s AND role IN ('restaurant_manager','restaurant_menu_editor','restaurant_analyst')"), {"id": assignment_id, "s": subdomain})
+    if result.rowcount != 1: raise HTTPException(status_code=404, detail="Staff assignment not found.")
+    db.commit(); return {"deleted": True}
+
+
 @router.get("/restaurants/{subdomain}/promotions")
 def promotions(subdomain: str, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
     try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="promotions")
@@ -347,6 +365,19 @@ def add_promotion(subdomain: str, request: PromotionInput, auth: AuthenticatedSe
     except PromotionError as exc:
         db.rollback(); raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
     return {"id": promotion.id, "code": promotion.code, "is_active": promotion.is_active, "restaurant_subdomain": subdomain}
+
+
+@router.patch("/restaurants/{subdomain}/promotions/{promotion_id}")
+def edit_promotion(subdomain: str, promotion_id: int, request: PromotionInput, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="promotions")
+    except PermissionError as exc: _forbidden(exc)
+    if db.scalar(select(Promotion.id).where(Promotion.id == promotion_id, Promotion.restaurant_subdomain == subdomain)) is None:
+        raise HTTPException(status_code=404, detail="Promotion not found.")
+    try:
+        promotion = update_promotion_campaign(db, principal=PromotionAdminPrincipal(user_id=auth.user.id, permissions=frozenset({"promotion:manage"})), promotion_id=promotion_id, changes=request.model_dump(exclude={"is_active"}), commit=True)
+    except PromotionError as exc:
+        db.rollback(); raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
+    return {"id": promotion.id, "code": promotion.code, "is_active": promotion.is_active}
 
 
 @router.patch("/restaurants/{subdomain}/promotions/{promotion_id}/activation")

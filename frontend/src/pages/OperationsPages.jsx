@@ -25,11 +25,12 @@ async function fetchRestaurantOperations(subdomain) {
 }
 
 async function fetchDeliveryOperations() {
-  const [orderData, statsData] = await Promise.all([
+  const [orderData, statsData, profileData] = await Promise.all([
     requestJson("/api/operations/delivery/orders"),
     requestJson("/api/operations/delivery/stats"),
+    requestJson("/api/operations/delivery/profile"),
   ]);
-  return { orderData, statsData };
+  return { orderData, statsData, profileData };
 }
 
 async function fetchCampaignOperations() {
@@ -164,12 +165,18 @@ export function DeliveryOperationsPage() {
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState("");
   const [error, setError] = useState("");
+  const [profile, setProfile] = useState(null);
+  const [profileForm, setProfileForm] = useState({ phone: "", vehicle_type: "bike" });
+  const [otp, setOtp] = useState("");
+  const [otpOrder, setOtpOrder] = useState("");
 
   const load = useCallback(async () => {
     try {
-      const { orderData, statsData } = await fetchDeliveryOperations();
+      const { orderData, statsData, profileData } = await fetchDeliveryOperations();
       setOrders(orderData.orders || []);
       setStats(statsData);
+      setProfile(profileData.profile);
+      if (profileData.profile) setProfileForm({ phone: profileData.profile.phone || "", vehicle_type: profileData.profile.vehicle_type || "bike" });
     } catch (loadError) {
       setError(loadError.message || "Delivery tasks are unavailable.");
     } finally {
@@ -186,10 +193,11 @@ export function DeliveryOperationsPage() {
   useEffect(() => {
     let active = true;
     fetchDeliveryOperations()
-      .then(({ orderData, statsData }) => {
+      .then(({ orderData, statsData, profileData }) => {
         if (!active) return;
         setOrders(orderData.orders || []);
         setStats(statsData);
+        setProfile(profileData.profile);
       })
       .catch((loadError) => {
         if (active) setError(loadError.message || "Delivery tasks are unavailable.");
@@ -231,13 +239,36 @@ export function DeliveryOperationsPage() {
     if (order.status === "assigned_to_delivery") return <button className="primary-action" type="button" onClick={() => transition(order, "accept")}>Accept delivery</button>;
     if (order.status === "delivery_accepted") return <button className="primary-action" type="button" onClick={() => transition(order, "picked_up")}>Mark picked up</button>;
     if (order.status === "picked_up") return <button className="primary-action" type="button" onClick={() => transition(order, "out_for_delivery")}>Start delivery</button>;
-    if (order.status === "out_for_delivery") return <button className="primary-action" type="button" onClick={() => transition(order, "delivered")}>Confirm delivered</button>;
+    if (order.status === "out_for_delivery") return otpOrder === order.order_id ? <><input aria-label="Delivery OTP" inputMode="numeric" maxLength={6} value={otp} onChange={(event) => setOtp(event.target.value)} placeholder="6-digit OTP" /><button className="primary-action" type="button" onClick={() => completeWithOtp(order.order_id)}>Verify delivery</button></> : <button className="primary-action" type="button" onClick={() => requestOtp(order.order_id)}>Request customer OTP</button>;
     return null;
+  }
+
+  async function saveProfile(event) {
+    event.preventDefault();
+    try {
+      const data = await requestJson("/api/operations/delivery/profile", { method: "PUT", body: JSON.stringify(profileForm) });
+      setProfile(data.profile);
+    } catch (saveError) { setError(saveError.message || "Profile could not be saved."); }
+  }
+
+  async function requestOtp(orderId) {
+    try {
+      const data = await requestJson(`/api/operations/orders/${encodeURIComponent(orderId)}/delivery-proof/otp`, { method: "POST" });
+      setOtpOrder(orderId); setOtp(data.otp || "");
+    } catch (otpError) { setError(otpError.message || "The delivery OTP could not be generated."); }
+  }
+
+  async function completeWithOtp(orderId) {
+    try {
+      await requestJson(`/api/operations/delivery/orders/${encodeURIComponent(orderId)}/complete`, { method: "POST", headers: { "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ otp }) });
+      setOtp(""); setOtpOrder(""); await load();
+    } catch (completeError) { setError(completeError.message || "Delivery proof could not be verified."); }
   }
 
   return (
     <section className="ops-page">
       <OperationsHeading kicker="DELIVERY OPERATIONS" title="Delivery dashboard" description="Claim eligible pickups and update only the delivery milestones assigned to you." onRefresh={refresh} loading={loading} />
+      <form className="ops-profile-form" onSubmit={saveProfile}><strong>Partner profile</strong><input aria-label="Delivery phone" placeholder="Phone" value={profileForm.phone} onChange={(event) => setProfileForm({ ...profileForm, phone: event.target.value })} /><select aria-label="Vehicle type" value={profileForm.vehicle_type} onChange={(event) => setProfileForm({ ...profileForm, vehicle_type: event.target.value })}><option value="bike">Bike</option><option value="scooter">Scooter</option><option value="car">Car</option><option value="cycle">Cycle</option><option value="other">Other</option></select><span>{profile?.status || "Not registered"}</span><button className="secondary-action" type="submit">Save profile</button></form>
       <div className="ops-metrics"><article><strong>{stats.active}</strong><span>Active assignments</span></article><article><strong>{stats.delivered}</strong><span>Delivered</span></article><article><strong>{stats.total}</strong><span>Total assignments</span></article></div>
       <ErrorNotice error={error} />
       {loading ? <p role="status">Loading delivery tasks…</p> : orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><p>{order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)}</p>{order.available_to_claim ? <p>Pickup and delivery details are shown after claiming this order.</p> : order.delivery_address && <address>{order.delivery_address.recipient_name}<br />{order.delivery_address.house_building}, {order.delivery_address.street_locality}<br />{order.delivery_address.city}, {order.delivery_address.state} {order.delivery_address.postal_code}<br />{order.delivery_address.phone}</address>}<div className="ops-order-actions">{pending === order.order_id ? <span role="status">Updating…</span> : actions(order)}</div></article>)}</div> : !error && <p className="ops-empty">No eligible or assigned deliveries right now.</p>}

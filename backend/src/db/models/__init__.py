@@ -3,6 +3,13 @@
 from src.db.models.ai_memory import UserAIMemory
 from src.db.models.cart import Cart, CartItem
 from src.db.models.customer_engagement import RestaurantFavorite, RestaurantReview
+from src.db.models.delivery import (
+    DeliveryLocation,
+    DeliveryPartnerProfile,
+    DeliveryPartnerZone,
+    DeliveryProof,
+    DeliveryZone,
+)
 from src.db.models.login_attempt import LoginAttempt
 from src.db.models.order_history import OrderHistory
 from src.db.models.operations import (
@@ -38,6 +45,11 @@ __all__ = [
     "CartItem",
     "DeliveryAssignment",
     "DeliveryAssignmentEvent",
+    "DeliveryLocation",
+    "DeliveryPartnerProfile",
+    "DeliveryPartnerZone",
+    "DeliveryProof",
+    "DeliveryZone",
     "LoginAttempt",
     "LoyaltyConfiguration",
     "LoyaltyRedemptionReservation",

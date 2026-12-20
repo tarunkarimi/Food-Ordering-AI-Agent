@@ -1,7 +1,10 @@
 """Authenticated role-scoped fulfilment and campaign administration APIs."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
+import json
+import secrets
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
@@ -13,6 +16,12 @@ from src.api.dependencies import AuthenticatedSession, get_current_session
 from src.db.database import get_db
 from src.db.models import (
     DeliveryAssignment,
+    DeliveryLocation,
+    DeliveryPartnerProfile,
+    DeliveryPartnerZone,
+    DeliveryProof,
+    DeliveryZone,
+    UserRoleAssignment,
     OrderHistory,
     OrderLifecycleOutbox,
     Promotion,
@@ -200,6 +209,40 @@ class CampaignActivationRequest(BaseModel):
     is_active: bool
 
 
+class DeliveryProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    phone: str | None = Field(default=None, max_length=32)
+    vehicle_type: Literal["bike", "scooter", "car", "cycle", "other"] | None = None
+
+
+class DeliveryVerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approved: bool
+    note: str | None = Field(default=None, max_length=500)
+
+
+class DeliveryZoneRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=2, max_length=120)
+    postal_codes: list[str] = Field(default_factory=list, max_length=500)
+    is_active: bool = True
+
+
+class DeliveryZoneUpdateRequest(DeliveryZoneRequest):
+    pass
+
+
+class LocationUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+
+class ProofVerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    otp: str = Field(pattern=r"^\d{6}$")
+
+
 @router.get("/restaurant/orders")
 def restaurant_orders(
     subdomain: str | None = Query(default=None, min_length=1, max_length=255),
@@ -287,7 +330,9 @@ def delivery_orders(
     auth: AuthenticatedSession = Depends(get_current_session),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    _require_role(db, user_id=auth.user.id, role="delivery_partner")
+    profile = db.get(DeliveryPartnerProfile, auth.user.id)
+    if profile is None or profile.status != "approved" or not has_role(db, user_id=auth.user.id, role="delivery_partner"):
+        return {"orders": [], "limit": limit, "offset": offset, "profile_status": profile.status if profile else "not_registered"}
     available = db.scalars(
         select(OrderHistory)
         .where(
@@ -349,7 +394,9 @@ def delivery_stats(
     auth: AuthenticatedSession = Depends(get_current_session),
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
-    _require_role(db, user_id=auth.user.id, role="delivery_partner")
+    profile = db.get(DeliveryPartnerProfile, auth.user.id)
+    if profile is None or profile.status != "approved" or not has_role(db, user_id=auth.user.id, role="delivery_partner"):
+        return {"active": 0, "delivered": 0, "total": 0}
     rows = db.execute(
         select(DeliveryAssignment.status, func.count())
         .where(DeliveryAssignment.delivery_partner_user_id == auth.user.id)
@@ -363,6 +410,215 @@ def delivery_stats(
     }
 
 
+def _delivery_profile(db: Session, user_id: int) -> DeliveryPartnerProfile:
+    profile = db.get(DeliveryPartnerProfile, user_id)
+    if profile is None or profile.status != "approved" or not has_role(db, user_id=user_id, role="delivery_partner"):
+        raise HTTPException(status_code=403, detail="An approved delivery-partner profile is required.")
+    return profile
+
+
+def _admin_required(db: Session, user_id: int) -> None:
+    try:
+        promotion_admin_principal(db, user_id=user_id)
+    except OperationsError as exc:
+        _raise_operation_error(exc)
+
+
+def _zone_for_order(order: OrderHistory, db: Session) -> DeliveryZone | None:
+    try:
+        address = json.loads(order.delivery_address_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    postal = str(address.get("postal_code") or "").strip()
+    if not postal:
+        return None
+    zones = db.scalars(select(DeliveryZone).where(DeliveryZone.is_active.is_(True))).all()
+    for zone in zones:
+        if postal in set(json.loads(zone.postal_codes or "[]")):
+            return zone
+    return None
+
+
+@router.get("/delivery/profile")
+def delivery_profile(
+    auth: AuthenticatedSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    profile = db.get(DeliveryPartnerProfile, auth.user.id)
+    return {"profile": None if profile is None else {"user_id": profile.user_id, "phone": profile.phone,
+        "vehicle_type": profile.vehicle_type, "status": profile.status, "is_online": profile.is_online,
+        "verification_note": profile.verification_note, "verified_at": profile.verified_at}}
+
+
+@router.put("/delivery/profile")
+def update_delivery_profile(
+    request: DeliveryProfileRequest,
+    auth: AuthenticatedSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    profile = db.get(DeliveryPartnerProfile, auth.user.id)
+    if profile is None:
+        profile = DeliveryPartnerProfile(user_id=auth.user.id, phone=request.phone, vehicle_type=request.vehicle_type)
+        db.add(profile)
+    else:
+        profile.phone = request.phone
+        profile.vehicle_type = request.vehicle_type
+    db.commit()
+    return {"profile": {"user_id": profile.user_id, "phone": profile.phone, "vehicle_type": profile.vehicle_type,
+        "status": profile.status, "is_online": profile.is_online}}
+
+
+@router.post("/delivery/profile/online")
+def set_delivery_online(
+    online: bool = Query(...),
+    auth: AuthenticatedSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    profile = _delivery_profile(db, auth.user.id)
+    profile.is_online = online
+    db.commit()
+    return {"is_online": profile.is_online}
+
+
+@router.get("/admin/delivery/partners")
+def admin_delivery_partners(
+    auth: AuthenticatedSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _admin_required(db, auth.user.id)
+    profiles = db.scalars(select(DeliveryPartnerProfile).order_by(DeliveryPartnerProfile.updated_at.desc())).all()
+    return {"partners": [{"user_id": item.user_id, "phone": item.phone, "vehicle_type": item.vehicle_type,
+        "status": item.status, "is_online": item.is_online, "verification_note": item.verification_note} for item in profiles]}
+
+
+@router.post("/admin/delivery/partners/{partner_id}/verify")
+def verify_delivery_partner(
+    partner_id: int,
+    request: DeliveryVerificationRequest,
+    auth: AuthenticatedSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _admin_required(db, auth.user.id)
+    profile = db.get(DeliveryPartnerProfile, partner_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Delivery partner profile not found.")
+    profile.status = "approved" if request.approved else "deactivated"
+    profile.verification_note = request.note
+    profile.verified_at = datetime.now(timezone.utc) if request.approved else None
+    if request.approved and not has_role(db, user_id=partner_id, role="delivery_partner"):
+        db.add(UserRoleAssignment(user_id=partner_id, role="delivery_partner", assigned_by_user_id=auth.user.id))
+    db.commit()
+    return {"user_id": partner_id, "status": profile.status}
+
+
+@router.get("/admin/delivery/zones")
+def list_delivery_zones(auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    _admin_required(db, auth.user.id)
+    zones = db.scalars(select(DeliveryZone).order_by(DeliveryZone.name)).all()
+    return {"zones": [{"id": zone.id, "name": zone.name, "postal_codes": json.loads(zone.postal_codes or "[]"), "is_active": zone.is_active} for zone in zones]}
+
+
+@router.post("/admin/delivery/zones", status_code=status.HTTP_201_CREATED)
+def create_delivery_zone(request: DeliveryZoneRequest, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    _admin_required(db, auth.user.id)
+    zone = DeliveryZone(name=request.name.strip(), postal_codes=json.dumps(sorted({item.strip() for item in request.postal_codes if item.strip()})), is_active=request.is_active)
+    db.add(zone)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A delivery zone with this name already exists.")
+    return {"id": zone.id, "name": zone.name, "postal_codes": json.loads(zone.postal_codes), "is_active": zone.is_active}
+
+
+@router.patch("/admin/delivery/zones/{zone_id}")
+def update_delivery_zone(zone_id: int, request: DeliveryZoneUpdateRequest, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    _admin_required(db, auth.user.id)
+    zone = db.get(DeliveryZone, zone_id)
+    if zone is None:
+        raise HTTPException(status_code=404, detail="Delivery zone not found.")
+    zone.name = request.name.strip()
+    zone.postal_codes = json.dumps(sorted({item.strip() for item in request.postal_codes if item.strip()}))
+    zone.is_active = request.is_active
+    db.commit()
+    return {"id": zone.id, "name": zone.name, "postal_codes": json.loads(zone.postal_codes), "is_active": zone.is_active}
+
+
+@router.post("/delivery/orders/{order_id}/location")
+def update_delivery_location(order_id: str, request: LocationUpdateRequest, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    _delivery_profile(db, auth.user.id)
+    assignment = db.scalar(select(DeliveryAssignment).where(DeliveryAssignment.order_id == order_id).with_for_update())
+    if assignment is None or assignment.delivery_partner_user_id != auth.user.id or assignment.status not in {"accepted", "picked_up", "out_for_delivery"}:
+        raise HTTPException(status_code=403, detail="This delivery is not assigned to the current partner.")
+    db.add(DeliveryLocation(order_id=order_id, delivery_partner_user_id=auth.user.id, latitude=request.latitude, longitude=request.longitude))
+    db.commit()
+    return {"order_id": order_id, "recorded": True}
+
+
+@router.get("/orders/{order_id}/delivery-tracking")
+def customer_delivery_tracking(order_id: str, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    order = db.scalar(select(OrderHistory).where(OrderHistory.order_id == order_id, OrderHistory.user_id == auth.user.id))
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    location = db.scalar(select(DeliveryLocation).where(DeliveryLocation.order_id == order_id).order_by(DeliveryLocation.recorded_at.desc()))
+    return {"order_id": order_id, "status": order.status, "location": None if location is None else {"latitude": float(location.latitude), "longitude": float(location.longitude), "recorded_at": location.recorded_at}}
+
+
+@router.post("/orders/{order_id}/delivery-proof/otp")
+def customer_delivery_otp(order_id: str, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    order = db.scalar(select(OrderHistory).where(OrderHistory.order_id == order_id, OrderHistory.user_id == auth.user.id).with_for_update())
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    if order.status not in {"out_for_delivery", "picked_up"}:
+        raise HTTPException(status_code=409, detail="Proof of delivery is not available for this order yet.")
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    proof = db.scalar(select(DeliveryProof).where(DeliveryProof.order_id == order_id).with_for_update())
+    if proof is None:
+        proof = DeliveryProof(order_id=order_id, otp_hash=hashlib.sha256(code.encode()).hexdigest(), expires_at=datetime.now(timezone.utc) + timedelta(minutes=15))
+        db.add(proof)
+    else:
+        proof.otp_hash = hashlib.sha256(code.encode()).hexdigest()
+        proof.expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+        proof.attempts = 0
+        proof.verified_at = None
+        proof.failed_at = None
+    db.commit()
+    return {"order_id": order_id, "otp": code, "expires_at": proof.expires_at}
+
+
+@router.post("/delivery/orders/{order_id}/complete")
+def complete_delivery(order_id: str, request: ProofVerificationRequest, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"), auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    profile = _delivery_profile(db, auth.user.id)
+    if idempotency_key is None:
+        raise HTTPException(status_code=422, detail="Idempotency-Key is required.")
+    assignment = db.scalar(select(DeliveryAssignment).where(DeliveryAssignment.order_id == order_id).with_for_update())
+    proof = db.scalar(select(DeliveryProof).where(DeliveryProof.order_id == order_id).with_for_update())
+    if assignment is None or assignment.delivery_partner_user_id != auth.user.id or assignment.status != "out_for_delivery":
+        raise HTTPException(status_code=403, detail="This delivery is not active for the current partner.")
+    if proof is None or proof.verified_at is not None:
+        raise HTTPException(status_code=409, detail="A valid delivery proof is required.")
+    now = datetime.now(timezone.utc)
+    if proof.expires_at < now or proof.attempts >= 5:
+        raise HTTPException(status_code=409, detail="The delivery OTP has expired or exceeded its attempt limit.")
+    proof.attempts += 1
+    if not secrets.compare_digest(proof.otp_hash, hashlib.sha256(request.otp.encode()).hexdigest()):
+        if proof.attempts >= 5:
+            proof.failed_at = now
+        db.commit()
+        raise HTTPException(status_code=422, detail="The delivery OTP is invalid.")
+    proof.verified_at = now
+    db.commit()
+    return _delivery_transition(order_id=order_id, target_status="delivered", idempotency_key=idempotency_key, auth=auth, db=db)
+
+
+@router.get("/admin/delivery/analytics")
+def delivery_analytics(auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)) -> dict[str, Any]:
+    _admin_required(db, auth.user.id)
+    rows = db.execute(select(DeliveryAssignment.status, func.count()).group_by(DeliveryAssignment.status)).all()
+    by_status = {row[0]: int(row[1]) for row in rows}
+    return {"assignments_by_status": by_status, "successful_deliveries": by_status.get("delivered", 0), "failed_deliveries": by_status.get("cancelled", 0), "total_assignments": sum(by_status.values())}
+
+
 def _delivery_transition(
     *,
     order_id: str,
@@ -371,9 +627,18 @@ def _delivery_transition(
     auth: AuthenticatedSession,
     db: Session,
 ) -> dict[str, Any]:
-    _require_role(db, user_id=auth.user.id, role="delivery_partner")
+    profile = _delivery_profile(db, auth.user.id)
     if idempotency_key is None:
         raise HTTPException(status_code=422, detail="Idempotency-Key is required.")
+    if target_status == "assigned_to_delivery":
+        if not profile.is_online:
+            raise HTTPException(status_code=409, detail="Go online before claiming a delivery.")
+        order = db.scalar(select(OrderHistory).where(OrderHistory.order_id == order_id).with_for_update())
+        if order is None:
+            raise HTTPException(status_code=404, detail="Order not found.")
+        active_zone_count = int(db.scalar(select(func.count()).select_from(DeliveryZone).where(DeliveryZone.is_active.is_(True))) or 0)
+        if active_zone_count and _zone_for_order(order, db) is None:
+            raise HTTPException(status_code=409, detail="This order is outside the active delivery zones.")
     try:
         order, replayed = transition_order(
             db,

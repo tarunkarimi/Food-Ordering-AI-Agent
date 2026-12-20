@@ -31,6 +31,7 @@ class RestaurantCreate(BaseModel):
     address: str | None = None
     locality: str | None = None
     postal_code: str | None = None
+    business_type: Literal["restaurant", "grocery", "supermarket", "convenience"] = "restaurant"
 
 
 class ProfileUpdate(BaseModel):
@@ -49,6 +50,7 @@ class ProfileUpdate(BaseModel):
     verification_status: Literal["pending", "approved", "rejected"] | None = None
     accepting_orders: bool | None = None
     temporary_closure_reason: str | None = None
+    business_type: Literal["restaurant", "grocery", "supermarket", "convenience"] | None = None
 
 
 class CategoryInput(BaseModel):
@@ -56,6 +58,7 @@ class CategoryInput(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     display_order: int = 0
     is_active: bool = True
+    parent_id: int | None = Field(default=None, ge=1)
 
 
 class ItemInput(BaseModel):
@@ -72,6 +75,25 @@ class ItemInput(BaseModel):
     attributes: dict[str, Any] = Field(default_factory=dict)
     display_order: int = 0
     is_featured: bool = False
+    brand_id: int | None = Field(default=None, ge=1)
+    unit_label: str | None = Field(default=None, max_length=40)
+    unit_quantity: Decimal | None = Field(default=None, gt=0)
+    substitution_policy: Literal["allow_any", "ask_customer", "reject"] = "ask_customer"
+
+
+class BrandInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=160)
+    image_url: str | None = None
+
+
+class VariantInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=160)
+    sku: str | None = Field(default=None, max_length=120)
+    price: Decimal = Field(ge=0)
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    is_available: bool = True
 
 
 class InventoryInput(BaseModel):
@@ -144,7 +166,7 @@ def create_restaurant(request: RestaurantCreate, auth: AuthenticatedSession = De
     if get_restaurant(db, slug):
         raise HTTPException(status_code=409, detail="That restaurant subdomain is already registered.")
     try:
-        db.execute(text("""INSERT INTO menu_backend.restaurants (subdomain,name,description,cuisine_types,phone,contact_email,address,locality,postal_code,owner_user_id,operational_status,verification_status,listing_type) VALUES (:s,:n,:d,:c,:p,:e,:a,:l,:pc,:u,'pending_review','pending','local_fixture')"""), {"s":slug, "n":request.name.strip(), "d":request.description, "c":request.cuisine_types, "p":request.phone, "e":request.contact_email, "a":request.address, "l":request.locality, "pc":request.postal_code, "u":auth.user.id})
+        db.execute(text("""INSERT INTO menu_backend.restaurants (subdomain,name,description,cuisine_types,phone,contact_email,address,locality,postal_code,owner_user_id,operational_status,verification_status,listing_type,business_type) VALUES (:s,:n,:d,:c,:p,:e,:a,:l,:pc,:u,'pending_review','pending','local_fixture',:bt)"""), {"s":slug, "n":request.name.strip(), "d":request.description, "c":request.cuisine_types, "p":request.phone, "e":request.contact_email, "a":request.address, "l":request.locality, "pc":request.postal_code, "u":auth.user.id, "bt":request.business_type})
         db.add_all([
             UserRoleAssignment(user_id=auth.user.id, role="restaurant_owner", restaurant_subdomain=slug, assigned_by_user_id=auth.user.id),
             UserRoleAssignment(user_id=auth.user.id, role="restaurant_partner", restaurant_subdomain=slug, assigned_by_user_id=auth.user.id),
@@ -168,7 +190,7 @@ def partner_restaurant(subdomain: str, auth: AuthenticatedSession = Depends(get_
 def update_restaurant(subdomain: str, request: ProfileUpdate, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
     try: role = require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="profile")
     except PermissionError as exc: _forbidden(exc)
-    if role not in {"restaurant_owner", "restaurant_partner", "administrator"} and (request.operational_status or request.verification_status):
+    if role not in {"restaurant_owner", "restaurant_partner", "administrator"} and (request.operational_status or request.verification_status or request.business_type):
         raise HTTPException(status_code=403, detail="Only owners can change restaurant status.")
     _restaurant_or_404(db, subdomain)
     values = request.model_dump(exclude_unset=True)
@@ -192,7 +214,9 @@ def add_category(subdomain: str, request: CategoryInput, auth: AuthenticatedSess
     try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
     except PermissionError as exc: _forbidden(exc)
     try:
-        row = db.execute(text("INSERT INTO menu_backend.restaurant_categories (restaurant_subdomain,name,display_order,is_active) VALUES (:s,:n,:o,:a) RETURNING *"), {"s":subdomain,"n":request.name.strip(),"o":request.display_order,"a":request.is_active}).mappings().one()
+        if request.parent_id is not None and not db.execute(text("SELECT 1 FROM menu_backend.restaurant_categories WHERE id=:id AND restaurant_subdomain=:s"), {"id":request.parent_id,"s":subdomain}).first():
+            raise HTTPException(status_code=422, detail="Parent category does not belong to this store.")
+        row = db.execute(text("INSERT INTO menu_backend.restaurant_categories (restaurant_subdomain,name,parent_id,display_order,is_active) VALUES (:s,:n,:p,:o,:a) RETURNING *"), {"s":subdomain,"n":request.name.strip(),"p":request.parent_id,"o":request.display_order,"a":request.is_active}).mappings().one()
         sync_catalog(db, subdomain); db.commit(); return dict(row)
     except Exception as exc:
         db.rollback(); raise HTTPException(status_code=409, detail="Category name already exists or is invalid.") from exc
@@ -202,7 +226,9 @@ def add_category(subdomain: str, request: CategoryInput, auth: AuthenticatedSess
 def edit_category(subdomain: str, category_id: int, request: CategoryInput, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
     try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
     except PermissionError as exc: _forbidden(exc)
-    row = db.execute(text("UPDATE menu_backend.restaurant_categories SET name=:n,display_order=:o,is_active=:a WHERE id=:id AND restaurant_subdomain=:s RETURNING *"), {"n":request.name.strip(),"o":request.display_order,"a":request.is_active,"id":category_id,"s":subdomain}).mappings().first()
+    if request.parent_id == category_id or (request.parent_id is not None and not db.execute(text("SELECT 1 FROM menu_backend.restaurant_categories WHERE id=:id AND restaurant_subdomain=:s"), {"id":request.parent_id,"s":subdomain}).first()):
+        raise HTTPException(status_code=422, detail="Parent category is invalid.")
+    row = db.execute(text("UPDATE menu_backend.restaurant_categories SET name=:n,parent_id=:p,display_order=:o,is_active=:a WHERE id=:id AND restaurant_subdomain=:s RETURNING *"), {"n":request.name.strip(),"p":request.parent_id,"o":request.display_order,"a":request.is_active,"id":category_id,"s":subdomain}).mappings().first()
     if not row: raise HTTPException(status_code=404, detail="Category not found.")
     sync_catalog(db, subdomain); db.commit(); return dict(row)
 
@@ -234,7 +260,7 @@ def add_item(subdomain: str, request: ItemInput, auth: AuthenticatedSession = De
     if not category: raise HTTPException(status_code=422, detail="Category does not belong to this restaurant.")
     item_id = request.id or f"{subdomain}-{slugify(request.title)}"
     try:
-        row = db.execute(text("""INSERT INTO menu_backend.menu_items (id,restaurant_subdomain,category_id,title,description,price,is_available,is_vegetarian,dietary_tags,image_url,attributes,display_order,is_featured) VALUES (:id,:s,:c,:t,:d,:p,:a,:v,:tags,:img,CAST(:attrs AS jsonb),:o,:f) RETURNING *"""), {"id":item_id,"s":subdomain,"c":request.category_id,"t":request.title.strip(),"d":request.description,"p":request.price,"a":request.is_available,"v":request.is_vegetarian,"tags":request.dietary_tags,"img":request.image_url,"attrs":json.dumps(request.attributes),"o":request.display_order,"f":request.is_featured}).mappings().one()
+        row = db.execute(text("""INSERT INTO menu_backend.menu_items (id,restaurant_subdomain,category_id,title,description,price,is_available,is_vegetarian,dietary_tags,image_url,attributes,display_order,is_featured,brand_id,unit_label,unit_quantity,substitution_policy) VALUES (:id,:s,:c,:t,:d,:p,:a,:v,:tags,:img,CAST(:attrs AS jsonb),:o,:f,:brand,:unit,:qty,:sub) RETURNING *"""), {"id":item_id,"s":subdomain,"c":request.category_id,"t":request.title.strip(),"d":request.description,"p":request.price,"a":request.is_available,"v":request.is_vegetarian,"tags":request.dietary_tags,"img":request.image_url,"attrs":json.dumps(request.attributes),"o":request.display_order,"f":request.is_featured,"brand":request.brand_id,"unit":request.unit_label,"qty":request.unit_quantity,"sub":request.substitution_policy}).mappings().one()
         sync_catalog(db, subdomain); db.commit(); return item_payload(row)
     except Exception as exc: db.rollback(); raise HTTPException(status_code=409, detail="Menu item ID already exists or is invalid.") from exc
 
@@ -245,7 +271,7 @@ def edit_item(subdomain: str, item_id: str, request: ItemInput, auth: Authentica
     except PermissionError as exc: _forbidden(exc)
     category = db.execute(text("SELECT 1 FROM menu_backend.restaurant_categories WHERE id=:id AND restaurant_subdomain=:s"), {"id":request.category_id,"s":subdomain}).first()
     if not category: raise HTTPException(status_code=422, detail="Category does not belong to this restaurant.")
-    row = db.execute(text("""UPDATE menu_backend.menu_items SET category_id=:c,title=:t,description=:d,price=:p,is_available=:a,is_vegetarian=:v,dietary_tags=:tags,image_url=:img,attributes=CAST(:attrs AS jsonb),display_order=:o,is_featured=:f WHERE id=:i AND restaurant_subdomain=:s RETURNING *"""), {"c":request.category_id,"t":request.title.strip(),"d":request.description,"p":request.price,"a":request.is_available,"v":request.is_vegetarian,"tags":request.dietary_tags,"img":request.image_url,"attrs":json.dumps(request.attributes),"o":request.display_order,"f":request.is_featured,"i":item_id,"s":subdomain}).mappings().first()
+    row = db.execute(text("""UPDATE menu_backend.menu_items SET category_id=:c,title=:t,description=:d,price=:p,is_available=:a,is_vegetarian=:v,dietary_tags=:tags,image_url=:img,attributes=CAST(:attrs AS jsonb),display_order=:o,is_featured=:f,brand_id=:brand,unit_label=:unit,unit_quantity=:qty,substitution_policy=:sub WHERE id=:i AND restaurant_subdomain=:s RETURNING *"""), {"c":request.category_id,"t":request.title.strip(),"d":request.description,"p":request.price,"a":request.is_available,"v":request.is_vegetarian,"tags":request.dietary_tags,"img":request.image_url,"attrs":json.dumps(request.attributes),"o":request.display_order,"f":request.is_featured,"brand":request.brand_id,"unit":request.unit_label,"qty":request.unit_quantity,"sub":request.substitution_policy,"i":item_id,"s":subdomain}).mappings().first()
     if not row: raise HTTPException(status_code=404, detail="Menu item not found.")
     sync_catalog(db, subdomain); db.commit(); return item_payload(row)
 
@@ -256,6 +282,88 @@ def delete_item(subdomain: str, item_id: str, auth: AuthenticatedSession = Depen
     except PermissionError as exc: _forbidden(exc)
     result = db.execute(text("DELETE FROM menu_backend.menu_items WHERE id=:i AND restaurant_subdomain=:s"), {"i":item_id,"s":subdomain})
     if result.rowcount != 1: raise HTTPException(status_code=404, detail="Menu item not found.")
+    sync_catalog(db, subdomain); db.commit(); return {"deleted": True}
+
+
+@router.get("/restaurants/{subdomain}/brands")
+def brands(subdomain: str, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    rows = db.execute(text("SELECT * FROM menu_backend.brands WHERE restaurant_subdomain=:s ORDER BY name"), {"s": subdomain}).mappings().all()
+    return {"brands": [dict(row) for row in rows]}
+
+
+@router.post("/restaurants/{subdomain}/brands", status_code=201)
+def add_brand(subdomain: str, request: BrandInput, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    try:
+        row = db.execute(text("INSERT INTO menu_backend.brands (restaurant_subdomain,name,image_url) VALUES (:s,:n,:u) RETURNING *"), {"s": subdomain, "n": request.name.strip(), "u": request.image_url}).mappings().one()
+        db.commit()
+        return dict(row)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Brand already exists or is invalid.") from exc
+
+
+@router.patch("/restaurants/{subdomain}/brands/{brand_id}")
+def edit_brand(subdomain: str, brand_id: int, request: BrandInput, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    row = db.execute(text("UPDATE menu_backend.brands SET name=:n,image_url=:u WHERE id=:id AND restaurant_subdomain=:s RETURNING *"), {"n": request.name.strip(), "u": request.image_url, "id": brand_id, "s": subdomain}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Brand not found.")
+    db.commit()
+    return dict(row)
+
+
+@router.delete("/restaurants/{subdomain}/brands/{brand_id}")
+def delete_brand(subdomain: str, brand_id: int, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    result = db.execute(text("DELETE FROM menu_backend.brands WHERE id=:id AND restaurant_subdomain=:s"), {"id": brand_id, "s": subdomain})
+    if result.rowcount != 1:
+        raise HTTPException(status_code=404, detail="Brand not found.")
+    db.commit()
+    return {"deleted": True}
+
+
+@router.get("/restaurants/{subdomain}/items/{item_id}/variants")
+def variants(subdomain: str, item_id: str, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    rows = db.execute(text("SELECT * FROM menu_backend.product_variants WHERE restaurant_subdomain=:s AND item_id=:i ORDER BY id"), {"s": subdomain, "i": item_id}).mappings().all()
+    return {"variants": [dict(row) for row in rows]}
+
+
+@router.post("/restaurants/{subdomain}/items/{item_id}/variants", status_code=201)
+def add_variant(subdomain: str, item_id: str, request: VariantInput, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    if not db.execute(text("SELECT 1 FROM menu_backend.menu_items WHERE id=:i AND restaurant_subdomain=:s"), {"i": item_id, "s": subdomain}).first():
+        raise HTTPException(status_code=404, detail="Menu item not found.")
+    try:
+        row = db.execute(text("INSERT INTO menu_backend.product_variants (restaurant_subdomain,item_id,name,sku,price,attributes,is_available) VALUES (:s,:i,:n,:sku,:p,CAST(:a AS jsonb),:available) RETURNING *"), {"s": subdomain, "i": item_id, "n": request.name.strip(), "sku": request.sku, "p": request.price, "a": json.dumps(request.attributes), "available": request.is_available}).mappings().one()
+        sync_catalog(db, subdomain); db.commit(); return dict(row)
+    except Exception as exc:
+        db.rollback(); raise HTTPException(status_code=409, detail="Variant already exists or is invalid.") from exc
+
+
+@router.patch("/restaurants/{subdomain}/items/{item_id}/variants/{variant_id}")
+def edit_variant(subdomain: str, item_id: str, variant_id: int, request: VariantInput, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    row = db.execute(text("UPDATE menu_backend.product_variants SET name=:n,sku=:sku,price=:p,attributes=CAST(:a AS jsonb),is_available=:available WHERE id=:id AND item_id=:i AND restaurant_subdomain=:s RETURNING *"), {"n": request.name.strip(), "sku": request.sku, "p": request.price, "a": json.dumps(request.attributes), "available": request.is_available, "id": variant_id, "i": item_id, "s": subdomain}).mappings().first()
+    if not row: raise HTTPException(status_code=404, detail="Variant not found.")
+    sync_catalog(db, subdomain); db.commit(); return dict(row)
+
+
+@router.delete("/restaurants/{subdomain}/items/{item_id}/variants/{variant_id}")
+def delete_variant(subdomain: str, item_id: str, variant_id: int, auth: AuthenticatedSession = Depends(get_current_session), db: Session = Depends(get_db)):
+    try: require_access(db, user_id=auth.user.id, subdomain=subdomain, permission="menu")
+    except PermissionError as exc: _forbidden(exc)
+    result = db.execute(text("DELETE FROM menu_backend.product_variants WHERE id=:id AND item_id=:i AND restaurant_subdomain=:s"), {"id": variant_id, "i": item_id, "s": subdomain})
+    if result.rowcount != 1: raise HTTPException(status_code=404, detail="Variant not found.")
     sync_catalog(db, subdomain); db.commit(); return {"deleted": True}
 
 

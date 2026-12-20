@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 from order_storage import (
     IdempotencyConflict,
+    InsufficientInventory,
     OrderRepository,
     OrderStorageUnavailable,
     get_order_repository,
@@ -457,6 +458,8 @@ class OrderRequest(BaseModel):
     items: list[OrderItemRequest] = Field(min_length=1)
     delivery_address: DeliveryAddress
     pricing_adjustment: PricingAdjustment | None = None
+    substitution_preference: Literal["allow", "ask_customer", "reject"] = "ask_customer"
+    substitution_notes: str | None = Field(default=None, max_length=500)
 
 
 class OrderLifecycleRequest(BaseModel):
@@ -545,6 +548,7 @@ def get_menu(
     return {
         "restaurant_name": menu["restaurant_name"],
         "subdomain": subdomain,
+        "business_type": menu.get("business_type", "restaurant"),
         "items": menu["items"],
     }
 
@@ -777,6 +781,7 @@ def get_restaurant(
     return {
         "subdomain": subdomain,
         "name": menu["restaurant_name"],
+        "business_type": menu.get("business_type", "restaurant"),
         "item_count": len(items),
         "total_item_count": len(menu["items"]),
         "available_item_count": sum(
@@ -802,6 +807,38 @@ def get_restaurant(
         "minimum_order_value": menu.get("minimum_order_value"),
         "delivery_available": menu.get("delivery_available"),
     }
+
+
+@app.get("/products")
+def search_products(
+    q: str | None = Query(default=None, max_length=160),
+    subdomain: str | None = Query(default=None, max_length=255),
+    category: str | None = Query(default=None, max_length=160),
+    brand: str | None = Query(default=None, max_length=160),
+    available_only: bool = Query(default=True),
+    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
+):
+    """Search store-specific products without creating a second catalog."""
+    rows = catalog_repository.list_restaurants()
+    needle = (q or "").strip().casefold()
+    category_filter = (category or "").strip().casefold()
+    brand_filter = (brand or "").strip().casefold()
+    results = []
+    for store in rows:
+        if subdomain and store["subdomain"] != subdomain:
+            continue
+        for item in store.get("items", []):
+            if available_only and not _menu_item_is_available(item):
+                continue
+            if category_filter and category_filter not in str(item.get("category", "")).casefold():
+                continue
+            if brand_filter and brand_filter not in str(item.get("brand", "")).casefold():
+                continue
+            searchable = " ".join(str(item.get(key, "")) for key in ("title", "description", "brand", "category")).casefold()
+            if needle and needle not in searchable:
+                continue
+            results.append({"subdomain": store["subdomain"], "store_name": store["restaurant_name"], "business_type": store.get("business_type", "restaurant"), **item})
+    return {"products": results}
 
 
 # ------------------------------------------------------------------
@@ -1273,6 +1310,8 @@ def create_order(
             "final_total": float(final_total),
             "coupon_code": coupon_code,
             "delivery_address": order.delivery_address.model_dump(mode="json"),
+            "substitution_preference": order.substitution_preference,
+            "substitution_notes": order.substitution_notes,
         })
     except IdempotencyConflict as exc:
         _log_order_event("order.idempotency_conflict", level=logging.WARNING)
@@ -1280,6 +1319,8 @@ def create_order(
             status_code=409,
             detail="The idempotency key was already used for a different order.",
         ) from exc
+    except InsufficientInventory as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OrderStorageUnavailable, RuntimeError) as exc:
         _log_order_event("order.persistence_failure", level=logging.ERROR, subdomain=order.subdomain)
         raise HTTPException(

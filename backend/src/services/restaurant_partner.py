@@ -66,11 +66,15 @@ def sync_catalog(db: Session, subdomain: str) -> None:
                  'description', i.description, 'base_price', i.price, 'price', i.price,
                  'available', i.is_available AND c.is_active, 'is_vegetarian', i.is_vegetarian,
                  'dietary_tags', i.dietary_tags, 'image_url', i.image_url, 'attributes', i.attributes,
-                 'variations', COALESCE(i.attributes->'variations', '[]'::jsonb),
+                 'variations', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', v.id, 'name', v.name, 'price', v.price, 'available', v.is_available) ORDER BY v.id) FROM menu_backend.product_variants v WHERE v.item_id=i.id AND v.restaurant_subdomain=i.restaurant_subdomain), COALESCE(i.attributes->'variations', '[]'::jsonb)),
+                 'brand', b.name, 'brand_image_url', b.image_url,
+                 'unit_label', i.unit_label, 'unit_quantity', i.unit_quantity,
+                 'substitution_policy', i.substitution_policy,
                  'category', c.name, 'is_featured', i.is_featured, 'display_order', i.display_order)
                  ORDER BY i.display_order, i.id) FILTER (WHERE i.id IS NOT NULL), '[]'::jsonb) AS items
         FROM menu_backend.restaurant_categories c
         LEFT JOIN menu_backend.menu_items i ON i.category_id=c.id AND i.restaurant_subdomain=c.restaurant_subdomain
+        LEFT JOIN menu_backend.brands b ON b.id=i.brand_id AND b.restaurant_subdomain=i.restaurant_subdomain
         WHERE c.restaurant_subdomain=:s GROUP BY c.id ORDER BY c.display_order, c.id
     """), {"s": subdomain}).mappings().all()
     items: list[dict[str, Any]] = []
@@ -82,7 +86,7 @@ def sync_catalog(db: Session, subdomain: str) -> None:
         VALUES (:s, :name, CAST(:catalog AS jsonb), now())
         ON CONFLICT (subdomain) DO UPDATE SET restaurant_name=EXCLUDED.restaurant_name,
         catalog_json=EXCLUDED.catalog_json, updated_at=now()
-    """), {"s": subdomain, "name": restaurant["name"], "catalog": __import__("json").dumps({"items": items})})
+    """), {"s": subdomain, "name": restaurant["name"], "catalog": __import__("json").dumps({"items": items, "business_type": restaurant["business_type"]})})
 
 
 def item_payload(row: Any) -> dict[str, Any]:

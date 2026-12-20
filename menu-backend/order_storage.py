@@ -146,6 +146,8 @@ class MenuOrder(OrderBase):
     delivery_address_json: Mapped[str | None] = mapped_column(Text)
     delivery_partner_user_id: Mapped[str | None] = mapped_column(String(128))
     cancellation_reason: Mapped[str | None] = mapped_column(String(255))
+    substitution_preference: Mapped[str] = mapped_column(String(24), nullable=False, default="ask_customer")
+    substitution_notes: Mapped[str | None] = mapped_column(String(500))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
@@ -250,6 +252,8 @@ def serialize_order(order: MenuOrder) -> dict[str, Any]:
         "loyalty_points_redeemed": order.loyalty_points_redeemed,
         "final_total": float(order.final_total),
         "coupon_code": order.coupon_code,
+        "substitution_preference": order.substitution_preference,
+        "substitution_notes": order.substitution_notes,
         "status": order.status,
         "delivery_partner_user_id": order.delivery_partner_user_id,
     }
@@ -352,7 +356,7 @@ class PostgresOrderRepository:
                         continue
                     remaining = int(inventory["stock_quantity"]) - quantity
                     if remaining < 0:
-                        raise ValueError("Insufficient inventory for one or more menu items.")
+                        raise InsufficientInventory("Insufficient inventory for one or more menu items.")
                     session.execute(text("UPDATE menu_backend.inventory_items SET stock_quantity=:q, updated_at=now() WHERE id=:id"), {"q": remaining, "id": inventory["id"]})
                     session.execute(text("INSERT INTO menu_backend.inventory_adjustments (inventory_item_id,delta,resulting_quantity,reason,actor_user_id) VALUES (:id,:d,:q,:r,:u)"), {"id": inventory["id"], "d": -quantity, "q": remaining, "r": "Customer order", "u": order["user_id"]})
                     if remaining == 0:
@@ -376,6 +380,8 @@ class PostgresOrderRepository:
                     ),
                     final_total=order.get("final_total", order["subtotal"]),
                     coupon_code=order.get("coupon_code"),
+                    substitution_preference=order.get("substitution_preference", "ask_customer"),
+                    substitution_notes=order.get("substitution_notes"),
                     delivery_address_json=(
                         json.dumps(order["delivery_address"], sort_keys=True, separators=(",", ":"))
                         if order.get("delivery_address") is not None else None
@@ -459,6 +465,7 @@ class PostgresOrderRepository:
                 if order is None:
                     return None
                 if order.status == "confirmed":
+                    self._restore_inventory(session, order)
                     order.status = "cancelled"
                     order.cancelled_at = datetime.now(timezone.utc)
                     order.updated_at = datetime.now(timezone.utc)
@@ -562,6 +569,7 @@ class PostgresOrderRepository:
                 order.status = target_status
                 order.updated_at = datetime.now(timezone.utc)
                 if target_status in {"cancelled", "rejected"}:
+                    self._restore_inventory(session, order)
                     order.cancelled_at = datetime.now(timezone.utc)
                 session.add(
                     MenuOrderLifecycleEvent(
@@ -580,8 +588,28 @@ class PostgresOrderRepository:
         except SQLAlchemyError as exc:
             raise OrderStorageUnavailable from exc
 
+    @staticmethod
+    def _restore_inventory(session, order: MenuOrder) -> None:
+        """Return stock consumed by this order exactly once on cancellation/rejection."""
+        for item in order.items:
+            inventory = session.execute(text("""
+                SELECT id, stock_quantity FROM menu_backend.inventory_items
+                WHERE restaurant_subdomain=:s AND item_id=:i AND track_inventory=true
+                FOR UPDATE
+            """), {"s": order.subdomain, "i": item.item_id}).mappings().first()
+            if inventory is None:
+                continue
+            quantity = int(inventory["stock_quantity"]) + int(item.quantity)
+            session.execute(text("UPDATE menu_backend.inventory_items SET stock_quantity=:q, updated_at=now() WHERE id=:id"), {"q": quantity, "id": inventory["id"]})
+            session.execute(text("INSERT INTO menu_backend.inventory_adjustments (inventory_item_id,delta,resulting_quantity,reason,actor_user_id) VALUES (:id,:d,:q,:r,:u)"), {"id": inventory["id"], "d": item.quantity, "q": quantity, "r": f"Order {order.id} cancellation release", "u": order.user_id})
+            session.execute(text("UPDATE menu_backend.menu_items SET is_available=true WHERE id=:i AND restaurant_subdomain=:s"), {"i": item.item_id, "s": order.subdomain})
+
 
 class IdempotencyConflict(Exception):
+    pass
+
+
+class InsufficientInventory(Exception):
     pass
 
 

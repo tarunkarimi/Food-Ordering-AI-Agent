@@ -18,7 +18,7 @@ class PostgresCatalogRepository:
 
     def list_restaurants(self) -> list[dict]:
         statement = text(
-            "SELECT r.subdomain, r.name AS restaurant_name, r.description, r.cuisine_types, "
+            "SELECT r.subdomain, r.name AS restaurant_name, r.business_type, r.description, r.cuisine_types, "
             "r.address, r.locality, c.name AS city, c.state, c.country, r.postal_code, "
             "r.latitude, r.longitude, r.source_url, r.coordinate_source_url, r.listing_type, "
             "r.average_rating, r.delivery_estimate_minutes, r.minimum_order_value, "
@@ -43,7 +43,7 @@ class PostgresCatalogRepository:
 
     def get_restaurant(self, subdomain: str) -> dict | None:
         statement = text(
-            "SELECT r.subdomain, r.name AS restaurant_name, r.description, r.cuisine_types, "
+            "SELECT r.subdomain, r.name AS restaurant_name, r.business_type, r.description, r.cuisine_types, "
             "r.address, r.locality, c.name AS city, c.state, c.country, r.postal_code, "
             "r.latitude, r.longitude, r.source_url, r.coordinate_source_url, r.listing_type, "
             "r.average_rating, r.delivery_estimate_minutes, r.minimum_order_value, "
@@ -67,6 +67,7 @@ class PostgresCatalogRepository:
         return {
             "subdomain": row["subdomain"],
             "restaurant_name": row["restaurant_name"],
+            "business_type": row.get("business_type", "restaurant"),
             "items": catalog["items"],
             "description": row.get("description"),
             "cuisine_types": row.get("cuisine_types") or [],

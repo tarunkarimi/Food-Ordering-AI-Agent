@@ -1,12 +1,15 @@
 import { useEffect, useRef } from "react";
 import {
   Bot,
+  Bike,
+  BriefcaseBusiness,
   ClipboardList,
   Heart,
   Home,
   LogOut,
   ShoppingBag,
   ShoppingCart,
+  ShieldCheck,
   Store,
   Utensils,
   UserRound,
@@ -33,6 +36,19 @@ function isActive(path, to) {
 
 export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, onSignOut }) {
   const userLabel = user?.email || user?.phone || "My account";
+  const roles = Array.isArray(user?.roles) ? user.roles : [];
+  const operationsLinks = [
+    roles.some((entry) => entry.role === "restaurant_partner")
+      ? { to: "/ops/restaurant", label: "Restaurant ops", icon: BriefcaseBusiness }
+      : null,
+    roles.some((entry) => entry.role === "delivery_partner")
+      ? { to: "/ops/delivery", label: "Delivery", icon: Bike }
+      : null,
+    roles.some((entry) => entry.role === "administrator")
+      ? { to: "/ops/admin", label: "Campaigns", icon: ShieldCheck }
+      : null,
+  ].filter(Boolean);
+  const navigationLinks = [...links, ...operationsLinks];
   const accountMenuRef = useRef(null);
 
   useEffect(() => {
@@ -65,7 +81,7 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
           <span><strong>FoodAI</strong><small>Good food, made simple</small></span>
         </AppLink>
         <nav className="desktop-nav" aria-label="Main navigation">
-          {links.map(({ to, label }) => (
+          {navigationLinks.map(({ to, label }) => (
             <AppLink
               key={to}
               to={to}
@@ -105,6 +121,7 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
           links[3],
           { to: "/cart", label: "Cart", icon: ShoppingBag },
           { to: "/profile", label: "Profile", icon: UserRound },
+          ...operationsLinks,
         ].map(({ to, label, icon: Icon }) => (
           <AppLink
             key={to}

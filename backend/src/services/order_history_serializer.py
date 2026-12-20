@@ -26,10 +26,12 @@ def serialize_order_history(order: OrderHistory) -> dict[str, Any]:
         "subdomain": order.subdomain,
         "status": order.status,
         "subtotal": float(order.subtotal),
-        "discount_amount": float(order.discount_amount),
-        "loyalty_discount_amount": float(order.loyalty_discount_amount),
-        "loyalty_points_redeemed": order.loyalty_points_redeemed,
-        "final_total": float(order.final_total),
+        "discount_amount": float(order.discount_amount or 0),
+        "loyalty_discount_amount": float(order.loyalty_discount_amount or 0),
+        "loyalty_points_redeemed": order.loyalty_points_redeemed or 0,
+        "final_total": float(
+            order.final_total if order.final_total is not None else order.subtotal
+        ),
         "coupon_code": order.coupon_code,
         "total_items": order.total_items,
         "items": items,

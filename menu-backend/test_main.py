@@ -99,6 +99,7 @@ class MemoryOrderRepository:
     def __init__(self):
         self.orders = {}
         self.keys = {}
+        self.lifecycle_events = {}
 
     def health(self):
         return True
@@ -126,6 +127,7 @@ class MemoryOrderRepository:
             "final_total": order.get("final_total", order["subtotal"]),
             "coupon_code": order.get("coupon_code"),
             "status": "confirmed",
+            "delivery_partner_user_id": None,
             "_user_id": order["user_id"],
         }
         self.orders[order_id] = (stored, fingerprint)
@@ -156,6 +158,49 @@ class MemoryOrderRepository:
             return None
         stored = self.orders[order_id][0]
         stored["status"] = "cancelled"
+        return self.get_order(order_id, user_id=user_id, subdomain=subdomain)
+
+    def transition_order(
+        self, order_id, *, user_id, subdomain, expected_status,
+        target_status, actor_user_id, actor_role, idempotency_key,
+    ):
+        existing = self.lifecycle_events.get((order_id, idempotency_key))
+        if existing:
+            if existing != (expected_status, target_status, actor_user_id, actor_role):
+                raise IdempotencyConflict
+            return self.get_order(order_id, user_id=user_id, subdomain=subdomain)
+        order = self.get_order(order_id, user_id=user_id, subdomain=subdomain)
+        if order is None:
+            return None
+        if order["status"] != expected_status:
+            raise IdempotencyConflict
+        allowed = {
+            "restaurant_partner": {
+                "confirmed": {"preparing", "rejected"},
+                "preparing": {"ready_for_pickup"},
+            },
+            "delivery_partner": {
+                "ready_for_pickup": {"assigned_to_delivery"},
+                "assigned_to_delivery": {"delivery_accepted"},
+                "delivery_accepted": {"picked_up"},
+                "picked_up": {"out_for_delivery"},
+                "out_for_delivery": {"delivered"},
+            },
+        }
+        if target_status not in allowed.get(actor_role, {}).get(expected_status, set()):
+            raise IdempotencyConflict
+        stored = self.orders[order_id][0]
+        if actor_role == "delivery_partner":
+            if target_status == "assigned_to_delivery":
+                if stored["delivery_partner_user_id"] is not None:
+                    raise IdempotencyConflict
+                stored["delivery_partner_user_id"] = actor_user_id
+            elif stored["delivery_partner_user_id"] != actor_user_id:
+                raise IdempotencyConflict
+        stored["status"] = target_status
+        self.lifecycle_events[(order_id, idempotency_key)] = (
+            expected_status, target_status, actor_user_id, actor_role,
+        )
         return self.get_order(order_id, user_id=user_id, subdomain=subdomain)
 
 
@@ -192,9 +237,11 @@ def reset_repository(monkeypatch):
     monkeypatch.setattr(menu_main, "MENU_SERVICE_API_KEY", TEST_MENU_SERVICE_KEY)
     repository.orders.clear()
     repository.keys.clear()
+    repository.lifecycle_events.clear()
     yield
     repository.orders.clear()
     repository.keys.clear()
+    repository.lifecycle_events.clear()
 
 
 client = TestClient(
@@ -216,7 +263,7 @@ def test_storage_health_requires_migrated_menu_schema():
     connection.scalar.return_value = "0002_future_menu_migration"
 
     assert repository.health() is True
-    assert connection.execute.call_count == 3
+    assert connection.execute.call_count == 4
     assert connection.scalar.call_args.args[0].text == (
         "SELECT version_num FROM menu_backend_alembic_version"
     )
@@ -821,6 +868,75 @@ def test_order_lookup_and_missing_order_lookup():
         "/orders/ORD-MISSING",
         params={"subdomain": "test", "user_id": "synthetic-user-001"},
     ).status_code == 404
+
+
+def test_internal_order_lifecycle_transition_is_idempotent_and_tenant_scoped():
+    created = client.post(
+        "/orders",
+        json=valid_order(),
+        headers={"Idempotency-Key": "lifecycle-create-key-01"},
+    ).json()
+    order_id = created["order_id"]
+    transition_headers = {"Idempotency-Key": "lifecycle-restaurant-key-01"}
+    body = {
+        "user_id": "synthetic-user-001",
+        "subdomain": "test",
+        "expected_status": "confirmed",
+        "target_status": "preparing",
+        "actor_user_id": "synthetic-restaurant-user",
+        "actor_role": "restaurant_partner",
+    }
+
+    first = client.post(
+        f"/orders/{order_id}/lifecycle",
+        params={"subdomain": "test"},
+        json=body,
+        headers=transition_headers,
+    )
+    retry = client.post(
+        f"/orders/{order_id}/lifecycle",
+        params={"subdomain": "test"},
+        json=body,
+        headers=transition_headers,
+    )
+
+    assert first.status_code == retry.status_code == 200
+    assert first.json()["status"] == retry.json()["status"] == "preparing"
+    assert len(repository.lifecycle_events) == 1
+    assert client.post(
+        f"/orders/{order_id}/lifecycle",
+        params={"subdomain": "other-tenant"},
+        json={**body, "subdomain": "other-tenant"},
+        headers={"Idempotency-Key": "lifecycle-wrong-tenant"},
+    ).status_code == 404
+
+
+def test_internal_order_lifecycle_rejects_invalid_transitions_and_keys():
+    created = client.post(
+        "/orders",
+        json=valid_order(),
+        headers={"Idempotency-Key": "lifecycle-create-key-02"},
+    ).json()
+    body = {
+        "user_id": "synthetic-user-001",
+        "subdomain": "test",
+        "expected_status": "confirmed",
+        "target_status": "delivered",
+        "actor_user_id": "synthetic-delivery-user",
+        "actor_role": "delivery_partner",
+    }
+    assert client.post(
+        f"/orders/{created['order_id']}/lifecycle",
+        params={"subdomain": "test"},
+        json=body,
+        headers={"Idempotency-Key": "lifecycle-invalid-transition"},
+    ).status_code == 409
+    assert client.post(
+        f"/orders/{created['order_id']}/lifecycle",
+        params={"subdomain": "test"},
+        json=body,
+        headers={"Idempotency-Key": "short"},
+    ).status_code == 400
 
 
 def test_idempotency_replays_same_order_and_conflicts_on_changed_payload():

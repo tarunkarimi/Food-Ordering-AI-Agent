@@ -24,6 +24,7 @@ from src.security.otp_policy import (
 )
 from src.security.password_policy import validate_password
 from src.security.jwt import create_access_token
+from src.services.operations import active_roles_for_user
 from src.api.dependencies import get_current_session, get_current_user
 from src.services.sessions import create_user_session, revoke_session
 from src.services.login_throttle import (
@@ -225,6 +226,7 @@ class AuthUserResponse(BaseModel):
     email_verified: bool
     phone_verified: bool
     is_active: bool
+    roles: list[dict[str, str | None]] = Field(default_factory=list)
 
 
 class LoginResponse(BaseModel):
@@ -674,6 +676,7 @@ def login(
         email_verified=user.email_verified,
         phone_verified=user.phone_verified,
         is_active=user.is_active,
+        roles=active_roles_for_user(db, user_id=user.id),
         ),
     )
 
@@ -935,6 +938,7 @@ def verify_login_otp(
         email_verified=user.email_verified,
         phone_verified=user.phone_verified,
         is_active=user.is_active,
+        roles=active_roles_for_user(db, user_id=user.id),
         ),
     )
 
@@ -1459,6 +1463,7 @@ def verify_verification_code(
 )
 def get_authenticated_user(
     user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> AuthUserResponse:
     """Return the currently authenticated user."""
     return AuthUserResponse(
@@ -1468,6 +1473,7 @@ def get_authenticated_user(
         email_verified=user.email_verified,
         phone_verified=user.phone_verified,
         is_active=user.is_active,
+        roles=active_roles_for_user(db, user_id=user.id),
     )
 
 @router.get("/sessions")

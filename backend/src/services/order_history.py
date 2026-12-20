@@ -1,12 +1,13 @@
 ﻿"""Persistent authenticated order-history services."""
 
 import json
+from hashlib import sha256
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from src.db.models import OrderHistory
+from src.db.models import OrderHistory, OrderLifecycleEvent
 from decimal import Decimal
 
 
@@ -64,6 +65,19 @@ def create_order_history(
     )
 
     db.add(order)
+    db.flush()
+    db.add(
+        OrderLifecycleEvent(
+            user_id=user_id,
+            order_id=order_id,
+            from_status=None,
+            to_status=status,
+            actor_user_id=user_id,
+            actor_role="customer",
+            restaurant_subdomain=subdomain,
+            idempotency_key=f"initial:{sha256(order_id.encode('utf-8')).hexdigest()}",
+        )
+    )
     db.flush()
     return order
 
@@ -144,6 +158,7 @@ def update_order_history_status(
     user_id: int,
     order_id: str,
     status: str,
+    commit: bool = True,
 ) -> OrderHistory | None:
     order = get_order_history(
         db,
@@ -154,7 +169,27 @@ def update_order_history_status(
     if order is None:
         return None
 
+    previous_status = order.status
     order.status = status
-    db.commit()
-    db.refresh(order)
+    if previous_status == "confirmed" and status == "cancelled":
+        db.add(
+            OrderLifecycleEvent(
+                user_id=user_id,
+                order_id=order_id,
+                from_status=previous_status,
+                to_status=status,
+                actor_user_id=user_id,
+                actor_role="customer",
+                restaurant_subdomain=order.subdomain,
+                idempotency_key=(
+                    "legacy-cancel:"
+                    + sha256(f"{user_id}:{order_id}".encode("utf-8")).hexdigest()
+                ),
+            )
+        )
+    if commit:
+        db.commit()
+        db.refresh(order)
+    else:
+        db.flush()
     return order

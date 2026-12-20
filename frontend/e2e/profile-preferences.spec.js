@@ -29,6 +29,14 @@ test("profile shows saved preferences from the API and keeps edits after refresh
       await route.fulfill({ json: { cart: { items: [] } } });
       return;
     }
+    if (path === "/api/loyalty" && method === "GET") {
+      await route.fulfill({ json: { points_balance: 0, lifetime_points: 0, transactions: [] } });
+      return;
+    }
+    if (path === "/api/offers/loyalty" && method === "GET") {
+      await route.fulfill({ json: { available_points: 0, lifetime_points: 0, transactions: [] } });
+      return;
+    }
     if (path === "/api/preferences" && method === "GET") {
       persistence.getCount += 1;
       if (persistence.getCount <= 2) {
@@ -57,8 +65,9 @@ test("profile shows saved preferences from the API and keeps edits after refresh
   });
 
   await page.goto("/profile");
-  await expect(page.getByRole("alert")).toContainText("Saved preferences are unavailable");
-  await page.getByRole("button", { name: "Try again" }).click();
+  const preferencesRegion = page.getByRole("region", { name: "Your saved food preferences" });
+  await expect(preferencesRegion.getByRole("alert")).toContainText("Saved preferences are unavailable");
+  await preferencesRegion.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByText(/You have not saved any food preferences yet/)).toBeVisible();
 
   await page.getByLabel("Cuisine preference").fill("South Indian");

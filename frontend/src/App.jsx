@@ -21,6 +21,11 @@ import {
   RestaurantsPage,
   SavedRestaurantsPage,
 } from "./pages/CustomerPages";
+import {
+  CampaignAdminPage,
+  DeliveryOperationsPage,
+  RestaurantOperationsPage,
+} from "./pages/OperationsPages";
 
 const MENU_API = import.meta.env.VITE_MENU_API_URL || "/menu-api";
 // Local development routes backend calls through the Vite proxy so the
@@ -246,6 +251,9 @@ function resolveRoute(path) {
     try { return { page: "order-detail", orderId: decodeURIComponent(orderMatch[1]) }; }
     catch { return { page: "not-found" }; }
   }
+  if (normalized === "/ops/restaurant") return { page: "restaurant-operations" };
+  if (normalized === "/ops/delivery") return { page: "delivery-operations" };
+  if (normalized === "/ops/admin") return { page: "campaign-admin" };
   if (normalized === "/restaurants") return { page: "restaurants" };
   if (normalized === "/favorites") return { page: "favorites" };
   const restaurantMatch = normalized.match(/^\/restaurants\/([^/]+)$/);
@@ -711,7 +719,7 @@ function App({ authenticatedUser, onSignOut }) {
 
   useEffect(() => {
     if (route.page !== "order-detail") return undefined;
-    if (order && order.order_id === route.orderId && Array.isArray(order.items)) return undefined;
+    if (detailOrderResult?.orderId === route.orderId && Array.isArray(detailOrderResult.order?.timeline)) return undefined;
 
     let active = true;
     apiRequest(`/api/orders/${encodeURIComponent(route.orderId)}`)
@@ -722,11 +730,11 @@ function App({ authenticatedUser, onSignOut }) {
       })
       .catch((error) => { if (active) setDetailOrderResult({ orderId: route.orderId, order: null, error: error.message || "Order details are unavailable." }); });
     return () => { active = false; };
-  }, [route.page, route.orderId, order]);
+  }, [route.page, route.orderId, order, detailOrderResult]);
 
-  const detailOrder = order && order.order_id === route.orderId && Array.isArray(order.items)
-    ? order
-    : detailOrderResult && detailOrderResult.orderId === route.orderId ? detailOrderResult.order : null;
+  const detailOrder = detailOrderResult && detailOrderResult.orderId === route.orderId && detailOrderResult.order
+    ? detailOrderResult.order
+    : order && order.order_id === route.orderId && Array.isArray(order.items) ? order : null;
   const detailOrderError = detailOrderResult && detailOrderResult.orderId === route.orderId ? detailOrderResult.error : "";
   const detailOrderLoading = route.page === "order-detail" && !detailOrder && !detailOrderError;
 
@@ -1634,7 +1642,16 @@ function App({ authenticatedUser, onSignOut }) {
         );
       }
 
-      const cancelledOrder = { ...targetOrder, status: data.status };
+      const cancelledOrder = {
+        ...targetOrder,
+        status: data.status,
+        timeline: Array.isArray(data.timeline)
+          ? data.timeline
+          : [
+              ...(Array.isArray(targetOrder.timeline) ? targetOrder.timeline : []),
+              { status: data.status, at: new Date().toISOString() },
+            ],
+      };
       setOrder((previous) => previous?.order_id === targetOrder.order_id ? cancelledOrder : previous);
       setDetailOrderResult({ orderId: targetOrder.order_id, order: cancelledOrder, error: "" });
 
@@ -1700,6 +1717,15 @@ function App({ authenticatedUser, onSignOut }) {
       break;
     case "profile":
       pageContent = <ProfilePage user={authenticatedUser} onSignOut={onSignOut} />;
+      break;
+    case "restaurant-operations":
+      pageContent = <RestaurantOperationsPage user={authenticatedUser} />;
+      break;
+    case "delivery-operations":
+      pageContent = <DeliveryOperationsPage />;
+      break;
+    case "campaign-admin":
+      pageContent = <CampaignAdminPage />;
       break;
     default:
       pageContent = <section className="not-found-page"><h1>We couldn’t find that page.</h1><p>Choose a destination to keep exploring FoodAI.</p><button type="button" className="primary-action" onClick={() => navigate("/")}>Go home <ArrowRight size={15} /></button></section>;

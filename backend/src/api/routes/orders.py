@@ -12,6 +12,7 @@ from src.services.order_history import (
     list_order_history,
 )
 from src.services.order_history_serializer import serialize_order_history
+from src.services.operations import order_timeline
 
 
 router = APIRouter()
@@ -71,4 +72,7 @@ def get_authenticated_order_history(
             detail="Order was not found.",
         )
 
-    return serialize_order_history(order)
+    return {
+        **serialize_order_history(order),
+        "timeline": order_timeline(db, order_id=order.order_id),
+    }

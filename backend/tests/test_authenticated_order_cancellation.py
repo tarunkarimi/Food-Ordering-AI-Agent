@@ -321,7 +321,7 @@ def test_cancellation_retry_reconciles_local_history_without_second_delete():
         original_update = cart_route.update_order_history_status
         update_attempts = 0
 
-        def fail_once_then_update(db, *, user_id, order_id, status):
+        def fail_once_then_update(db, *, user_id, order_id, status, commit=True):
             nonlocal update_attempts
             update_attempts += 1
             if update_attempts == 1:
@@ -331,6 +331,7 @@ def test_cancellation_retry_reconciles_local_history_without_second_delete():
                 user_id=user_id,
                 order_id=order_id,
                 status=status,
+                commit=commit,
             )
 
         response_body = {

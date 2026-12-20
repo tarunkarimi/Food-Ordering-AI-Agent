@@ -1,6 +1,9 @@
 ﻿"""FastAPI application bootstrap."""
 
+import asyncio
 import logging
+import sys
+from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI
@@ -9,12 +12,48 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from src.api.router import api_router
 from src.configs.config import config
+from src.db.database import SessionLocal
 from src.observability.health import get_readiness
 from src.observability.middleware import ObservabilityMiddleware
 from src.observability.security_headers import SecurityHeadersMiddleware
+from src.services.operations import dispatch_lifecycle_outbox
 
 
 logger = logging.getLogger(__name__)
+
+
+async def _lifecycle_outbox_worker() -> None:
+    """Poll committed lifecycle events and recover expired processing leases."""
+    while True:
+        try:
+            def dispatch() -> int:
+                with SessionLocal() as db:
+                    return dispatch_lifecycle_outbox(db, limit=25)
+
+            processed = await asyncio.to_thread(dispatch)
+            await asyncio.sleep(1 if processed else 15)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Lifecycle outbox worker pass failed")
+            await asyncio.sleep(15)
+
+
+@asynccontextmanager
+async def _application_lifespan(_app: FastAPI):
+    """Manage the outbox poller's startup and shutdown with the web app."""
+    worker = None
+    if "pytest" not in sys.modules:
+        worker = asyncio.create_task(_lifecycle_outbox_worker())
+    try:
+        yield
+    finally:
+        if worker is not None:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
 
 
 def _frontend_origins() -> list[str]:
@@ -31,6 +70,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Food Ordering AI Agent",
         version="1.0.0",
+        lifespan=_application_lifespan,
     )
 
     app.add_middleware(ObservabilityMiddleware)
@@ -51,6 +91,7 @@ def create_app() -> FastAPI:
             "Content-Type",
             "Accept",
             "X-Request-ID",
+            "Idempotency-Key",
         ],
     )
 

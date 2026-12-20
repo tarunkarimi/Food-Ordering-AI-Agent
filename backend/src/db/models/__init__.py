@@ -5,6 +5,14 @@ from src.db.models.cart import Cart, CartItem
 from src.db.models.customer_engagement import RestaurantFavorite, RestaurantReview
 from src.db.models.login_attempt import LoginAttempt
 from src.db.models.order_history import OrderHistory
+from src.db.models.operations import (
+    DeliveryAssignment,
+    DeliveryAssignmentEvent,
+    OrderLifecycleEvent,
+    OrderLifecycleOutbox,
+    PromotionAdminAuditEvent,
+    UserRoleAssignment,
+)
 from src.db.models.order_operation import OrderOperation
 from src.db.models.ordering_intelligence import (
     UserOrderingItemStat,
@@ -28,13 +36,18 @@ from src.db.models.user_preferences import UserPreferences
 __all__ = [
     "Cart",
     "CartItem",
+    "DeliveryAssignment",
+    "DeliveryAssignmentEvent",
     "LoginAttempt",
     "LoyaltyConfiguration",
     "LoyaltyRedemptionReservation",
     "LoyaltyTransaction",
     "OrderHistory",
+    "OrderLifecycleEvent",
+    "OrderLifecycleOutbox",
     "OrderOperation",
     "Promotion",
+    "PromotionAdminAuditEvent",
     "PromotionRedemption",
     "RestaurantFavorite",
     "RestaurantReview",
@@ -45,6 +58,7 @@ __all__ = [
     "UserOrderingRestaurantStat",
     "UserOrderingProcessedOrder",
     "UserPreferences",
+    "UserRoleAssignment",
     "UserSession",
     "UserVerificationCode",
 ]

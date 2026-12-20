@@ -5,7 +5,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from src.db.database import SessionLocal
-from src.db.models import User
+from src.db.models import User, UserRoleAssignment
 from src.main import app
 from src.security.passwords import hash_password
 from src.services.sessions import create_user_session
@@ -68,6 +68,38 @@ def test_me_returns_authenticated_user() -> None:
 
     assert "password" not in data
     assert "password_hash" not in data
+
+
+def test_me_returns_only_active_trusted_roles() -> None:
+    user_id = _create_user()
+    with SessionLocal() as db:
+        db.add_all(
+            [
+                UserRoleAssignment(
+                    user_id=user_id,
+                    role="restaurant_partner",
+                    restaurant_subdomain="verified-shop",
+                    is_active=True,
+                ),
+                UserRoleAssignment(
+                    user_id=user_id,
+                    role="delivery_partner",
+                    is_active=False,
+                ),
+            ]
+        )
+        db.commit()
+    token = _create_session_token(user_id)
+
+    response = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["roles"] == [
+        {"role": "restaurant_partner", "restaurant_subdomain": "verified-shop"}
+    ]
 
 
 def test_me_rejects_invalid_token() -> None:

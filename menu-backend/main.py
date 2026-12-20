@@ -459,6 +459,15 @@ class OrderRequest(BaseModel):
     pricing_adjustment: PricingAdjustment | None = None
 
 
+class OrderLifecycleRequest(BaseModel):
+    user_id: str = Field(min_length=1, max_length=128)
+    subdomain: str = Field(min_length=1, max_length=255)
+    expected_status: str = Field(min_length=1, max_length=32)
+    target_status: str = Field(min_length=1, max_length=32)
+    actor_user_id: str = Field(min_length=1, max_length=128)
+    actor_role: Literal["customer", "restaurant_partner", "delivery_partner"]
+
+
 def require_menu_service_key(
     x_menu_service_key: str | None = Header(default=None),
 ) -> None:
@@ -1318,6 +1327,45 @@ def get_order(
 # ------------------------------------------------------------------
 # Order cancellation
 # ------------------------------------------------------------------
+
+@app.post(
+    "/orders/{order_id}/lifecycle",
+    dependencies=[Depends(require_menu_service_key)],
+)
+def transition_order(
+    order_id: str,
+    request: OrderLifecycleRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    repository: OrderRepository = Depends(get_order_repository),
+):
+    if not isinstance(idempotency_key, str) or not 8 <= len(idempotency_key) <= 128:
+        raise HTTPException(status_code=400, detail="A valid idempotency key is required.")
+    if request.subdomain.strip() != request.subdomain:
+        raise HTTPException(status_code=400, detail="Restaurant scope is invalid.")
+    try:
+        order = repository.transition_order(
+            order_id,
+            user_id=request.user_id,
+            subdomain=request.subdomain,
+            expected_status=request.expected_status,
+            target_status=request.target_status,
+            actor_user_id=request.actor_user_id,
+            actor_role=request.actor_role,
+            idempotency_key=idempotency_key,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Order lifecycle transition conflicts with its current state.",
+        ) from exc
+    except OrderStorageUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Order storage is temporarily unavailable.",
+        ) from exc
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    return order
 
 @app.delete(
     "/orders/{order_id}",

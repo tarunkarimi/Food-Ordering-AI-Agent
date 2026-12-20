@@ -1009,3 +1009,49 @@ a { color: inherit; }
 .chat-review-address strong { color: var(--ink, #2f2923); }
 .chat-review-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 @media (max-width: 600px) { .chat-address-grid { grid-template-columns: 1fr; } .chat-review-actions > button { flex: 1 1 100%; } }
+
+.ops-page { width: min(100% - 32px, 1060px); margin: 0 auto; padding: 38px 0 64px; }
+.ops-heading { margin-bottom: 24px; }
+.ops-heading > button { display: inline-flex; align-items: center; gap: 7px; margin-top: 10px; }
+.ops-scope-picker { display: grid; gap: 7px; max-width: 320px; margin-bottom: 20px; color: var(--muted, #766c62); }
+.ops-scope-picker select, .campaign-form input, .campaign-form select { min-height: 42px; padding: 9px 11px; border: 1px solid var(--line, #e7ddd2); border-radius: 8px; background: #fffdfa; color: var(--ink, #2f2923); font: inherit; }
+.ops-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 20px 0 26px; }
+.ops-metrics article { display: grid; gap: 5px; padding: 16px; border: 1px solid var(--line, #e7ddd2); border-radius: 12px; background: #fffdfa; }
+.ops-metrics strong { color: var(--terracotta-dark, #8b4838); font-size: 1.5rem; }
+.ops-metrics span, .ops-order-card p { color: var(--muted, #766c62); font-size: .88rem; }
+.ops-order-list { display: grid; gap: 13px; }
+.ops-order-card, .campaign-form { padding: 20px; border: 1px solid var(--line, #e7ddd2); border-radius: 14px; background: #fffdfa; }
+.ops-order-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.ops-order-title .eyebrow { margin: 0 0 4px; }
+.ops-order-title strong { overflow-wrap: anywhere; }
+.ops-order-card address { margin: 12px 0; color: var(--ink, #2f2923); font-size: .9rem; font-style: normal; line-height: 1.6; }
+.ops-order-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-top: 14px; }
+.ops-order-actions button { min-height: 39px; }
+.ops-empty { padding: 24px; border: 1px dashed var(--line, #e7ddd2); border-radius: 12px; color: var(--muted, #766c62); text-align: center; }
+.campaign-form { margin: 24px 0; }
+.campaign-form h2, .ops-section h2 { margin: 0 0 16px; font: 600 1.45rem Georgia, 'Times New Roman', serif; }
+.campaign-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+.campaign-form-grid label { display: grid; align-content: start; gap: 6px; color: var(--muted, #766c62); font-size: .84rem; }
+.campaign-form-grid .campaign-checkbox { display: flex; align-items: center; gap: 9px; }
+.campaign-checkbox input { width: 18px; min-height: 18px; }
+.campaign-state { padding: 6px 10px; border-radius: 999px; background: #eeeae2; color: #665e53; font-size: .8rem; }
+.campaign-state.is-active { background: #e7f2e7; color: #2e6336; }
+.ops-section { margin-top: 32px; }
+.campaign-audit-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.campaign-audit-list li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line, #e7ddd2); }
+.campaign-audit-list small { color: var(--muted, #766c62); }
+.order-timeline { margin: 20px 0; padding: 16px; border-radius: 12px; background: #f8f4ec; }
+.order-timeline h2 { margin: 0 0 13px; font: 600 1.2rem Georgia, 'Times New Roman', serif; }
+.order-timeline ol { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.order-timeline li { position: relative; display: grid; grid-template-columns: 14px 1fr; gap: 11px; min-height: 48px; }
+.order-timeline li:not(:last-child)::after { position: absolute; top: 14px; bottom: -1px; left: 6px; width: 1px; background: #d7cbbc; content: ""; }
+.order-timeline-marker { z-index: 1; width: 13px; height: 13px; margin-top: 2px; border: 2px solid var(--terracotta, #b65b42); border-radius: 50%; background: #fffdfa; }
+.order-timeline li > div { display: grid; gap: 3px; padding-bottom: 12px; text-transform: capitalize; }
+.order-timeline time, .order-timeline li p { color: var(--muted, #766c62); font-size: .8rem; text-transform: none; }
+.order-timeline li p { margin: 2px 0 0; }
+@media (max-width: 600px) {
+  .campaign-form-grid { grid-template-columns: 1fr; }
+  .ops-order-card, .campaign-form { padding: 16px; }
+  .mobile-nav { justify-content: flex-start; gap: 8px; overflow-x: auto; }
+  .mobile-nav a { flex: 0 0 52px; }
+}

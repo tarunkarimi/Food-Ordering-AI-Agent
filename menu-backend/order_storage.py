@@ -101,7 +101,12 @@ class MenuOrder(OrderBase):
             "user_id", "subdomain", "idempotency_key",
             name="uq_menu_order_idempotency_scope",
         ),
-        CheckConstraint("status IN ('confirmed', 'cancelled')", name="ck_menu_order_status"),
+        CheckConstraint(
+            "status IN ('confirmed', 'preparing', 'ready_for_pickup', "
+            "'assigned_to_delivery', 'delivery_accepted', 'picked_up', "
+            "'out_for_delivery', 'delivered', 'rejected', 'cancelled')",
+            name="ck_menu_order_status",
+        ),
         CheckConstraint("subtotal >= 0", name="ck_menu_order_subtotal_nonnegative"),
         CheckConstraint("discount_amount >= 0", name="ck_menu_order_discount_nonnegative"),
         CheckConstraint("discount_amount <= subtotal", name="ck_menu_order_discount_lte_subtotal"),
@@ -139,6 +144,7 @@ class MenuOrder(OrderBase):
     final_total: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
     coupon_code: Mapped[str | None] = mapped_column(String(64))
     delivery_address_json: Mapped[str | None] = mapped_column(Text)
+    delivery_partner_user_id: Mapped[str | None] = mapped_column(String(128))
     cancellation_reason: Mapped[str | None] = mapped_column(String(255))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
@@ -177,6 +183,32 @@ class MenuOrderItem(OrderBase):
     order: Mapped[MenuOrder] = relationship(back_populates="items")
 
 
+class MenuOrderLifecycleEvent(OrderBase):
+    __tablename__ = "order_lifecycle_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "order_id",
+            "idempotency_key",
+            name="uq_menu_order_lifecycle_order_key",
+        ),
+        {"schema": MENU_SCHEMA},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    order_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey(f"{MENU_SCHEMA}.orders.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    from_status: Mapped[str | None] = mapped_column(String(32))
+    to_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+
+
 class OrderRepository(Protocol):
     def health(self) -> bool: ...
     def get_idempotent_order(
@@ -186,6 +218,10 @@ class OrderRepository(Protocol):
     def create_order(self, order: dict[str, Any]) -> tuple[dict[str, Any], bool]: ...
     def get_order(self, order_id: str, *, user_id: str, subdomain: str) -> dict[str, Any] | None: ...
     def cancel_order(self, order_id: str, *, user_id: str, subdomain: str) -> dict[str, Any] | None: ...
+    def transition_order(
+        self, order_id: str, *, user_id: str, subdomain: str, expected_status: str,
+        target_status: str, actor_user_id: str, actor_role: str, idempotency_key: str,
+    ) -> dict[str, Any] | None: ...
 
 
 def request_fingerprint(order: dict[str, Any]) -> str:
@@ -215,6 +251,7 @@ def serialize_order(order: MenuOrder) -> dict[str, Any]:
         "final_total": float(order.final_total),
         "coupon_code": order.coupon_code,
         "status": order.status,
+        "delivery_partner_user_id": order.delivery_partner_user_id,
     }
 
 
@@ -245,12 +282,17 @@ class PostgresOrderRepository:
                 connection.execute(text(
                     "SELECT id, user_id, subdomain, idempotency_key, "
                     "request_fingerprint, status, discount_amount, final_total, coupon_code, "
-                    "loyalty_discount_amount, loyalty_points_redeemed "
+                    "loyalty_discount_amount, loyalty_points_redeemed, "
+                    "delivery_partner_user_id "
                     "FROM menu_backend.orders LIMIT 0"
                 ))
                 connection.execute(text(
                     "SELECT id, order_id, position, item_id, title, quantity, "
                     "unit_price, variation_json FROM menu_backend.order_items LIMIT 0"
+                ))
+                connection.execute(text(
+                    "SELECT id, order_id, from_status, to_status, actor_user_id, "
+                    "actor_role, idempotency_key FROM menu_backend.order_lifecycle_events LIMIT 0"
                 ))
             return True
         except OrderStorageUnavailable:
@@ -333,6 +375,22 @@ class PostgresOrderRepository:
                 ]
                 session.add(record)
                 session.flush()
+                session.add(
+                    MenuOrderLifecycleEvent(
+                        order_id=record.id,
+                        from_status=None,
+                        to_status=record.status,
+                        actor_user_id=record.user_id,
+                        actor_role="customer",
+                        idempotency_key=(
+                            "initial:"
+                            + hashlib.sha256(
+                                record.idempotency_key.encode("utf-8")
+                            ).hexdigest()
+                        ),
+                    )
+                )
+                session.flush()
                 result = serialize_order(record)
             return result, False
         except IdempotencyConflict:
@@ -380,8 +438,121 @@ class PostgresOrderRepository:
                     order.status = "cancelled"
                     order.cancelled_at = datetime.now(timezone.utc)
                     order.updated_at = datetime.now(timezone.utc)
+                    session.add(
+                        MenuOrderLifecycleEvent(
+                            order_id=order.id,
+                            from_status="confirmed",
+                            to_status="cancelled",
+                            actor_user_id=user_id,
+                            actor_role="customer",
+                            idempotency_key=(
+                                "legacy-cancel:"
+                                + hashlib.sha256(
+                                    f"{user_id}:{order_id}".encode("utf-8")
+                                ).hexdigest()
+                            ),
+                        )
+                    )
                 # Cancellation is idempotent so a lost response can be retried safely.
                 return serialize_order(order)
+        except SQLAlchemyError as exc:
+            raise OrderStorageUnavailable from exc
+
+    def transition_order(
+        self,
+        order_id: str,
+        *,
+        user_id: str,
+        subdomain: str,
+        expected_status: str,
+        target_status: str,
+        actor_user_id: str,
+        actor_role: str,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        transitions = {
+            "customer": {"confirmed": {"cancelled"}},
+            "restaurant_partner": {
+                "confirmed": {"preparing", "rejected"},
+                "preparing": {"ready_for_pickup"},
+            },
+            "delivery_partner": {
+                "ready_for_pickup": {"assigned_to_delivery"},
+                "assigned_to_delivery": {"delivery_accepted"},
+                "delivery_accepted": {"picked_up"},
+                "picked_up": {"out_for_delivery"},
+                "out_for_delivery": {"delivered"},
+            },
+        }
+        try:
+            with self.sessions() as session, session.begin():
+                previous_event = session.scalar(
+                    select(MenuOrderLifecycleEvent).where(
+                        MenuOrderLifecycleEvent.order_id == order_id,
+                        MenuOrderLifecycleEvent.idempotency_key == idempotency_key,
+                    )
+                )
+                if previous_event is not None:
+                    if (
+                        previous_event.to_status != target_status
+                        or previous_event.actor_user_id != actor_user_id
+                        or previous_event.actor_role != actor_role
+                        or previous_event.from_status != expected_status
+                    ):
+                        raise IdempotencyConflict
+                    order = session.scalar(
+                        select(MenuOrder).where(
+                            MenuOrder.id == order_id,
+                            MenuOrder.user_id == user_id,
+                            MenuOrder.subdomain == subdomain,
+                        )
+                    )
+                    return serialize_order(order) if order else None
+
+                order = session.scalar(
+                    select(MenuOrder)
+                    .where(
+                        MenuOrder.id == order_id,
+                        MenuOrder.user_id == user_id,
+                        MenuOrder.subdomain == subdomain,
+                    )
+                    .with_for_update()
+                )
+                if order is None:
+                    return None
+                if order.status != expected_status:
+                    raise IdempotencyConflict
+                if target_status not in transitions.get(actor_role, {}).get(order.status, set()):
+                    raise IdempotencyConflict
+                if actor_role == "customer" and actor_user_id != order.user_id:
+                    raise IdempotencyConflict
+                if actor_role == "restaurant_partner" and subdomain != order.subdomain:
+                    raise IdempotencyConflict
+                if actor_role == "delivery_partner":
+                    if target_status == "assigned_to_delivery":
+                        if order.delivery_partner_user_id is not None:
+                            raise IdempotencyConflict
+                        order.delivery_partner_user_id = actor_user_id
+                    elif order.delivery_partner_user_id != actor_user_id:
+                        raise IdempotencyConflict
+                order.status = target_status
+                order.updated_at = datetime.now(timezone.utc)
+                if target_status in {"cancelled", "rejected"}:
+                    order.cancelled_at = datetime.now(timezone.utc)
+                session.add(
+                    MenuOrderLifecycleEvent(
+                        order_id=order.id,
+                        from_status=expected_status,
+                        to_status=target_status,
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role,
+                        idempotency_key=idempotency_key,
+                    )
+                )
+                session.flush()
+                return serialize_order(order)
+        except IdempotencyConflict:
+            raise
         except SQLAlchemyError as exc:
             raise OrderStorageUnavailable from exc
 

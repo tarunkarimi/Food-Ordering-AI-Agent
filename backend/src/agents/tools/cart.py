@@ -284,9 +284,15 @@ def _place_order_with_outbox(
             operation.order_id = order_id
             mark_operation_complete(db, operation, response=result, commit=False)
             db.commit()
-        except Exception:
+        except Exception as error:
             db.rollback()
-            log_event(logger, "agent_checkout.reconciliation_failure", level=logging.ERROR, operation_id=operation.id)
+            log_event(
+                logger,
+                "agent_checkout.reconciliation_failure",
+                level=logging.ERROR,
+                operation_id=operation.id,
+                error_type=type(error).__name__,
+            )
             raise
         log_event(logger, "agent_checkout.reconciliation_succeeded", operation_id=operation.id)
         return result, total_items

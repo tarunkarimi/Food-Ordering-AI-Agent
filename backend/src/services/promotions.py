@@ -544,6 +544,7 @@ def create_promotion_campaign(
     per_customer_limit: int | None = None,
     first_order_only: bool = False,
     is_active: bool = False,
+    commit: bool = True,
 ) -> Promotion:
     _require_campaign_admin(principal)
     values = _validated_campaign_fields({
@@ -564,7 +565,10 @@ def create_promotion_campaign(
     })
     promotion = Promotion(**values)
     db.add(promotion)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(promotion)
     return promotion
 
@@ -575,6 +579,7 @@ def update_promotion_campaign(
     principal: PromotionAdminPrincipal,
     promotion_id: int,
     changes: dict[str, Any],
+    commit: bool = True,
 ) -> Promotion:
     _require_campaign_admin(principal)
     if not changes or "is_active" in changes:
@@ -614,7 +619,10 @@ def update_promotion_campaign(
     values["is_active"] = promotion.is_active
     for field, value in _validated_campaign_fields(values).items():
         setattr(promotion, field, value)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(promotion)
     return promotion
 
@@ -625,6 +633,7 @@ def set_promotion_active(
     principal: PromotionAdminPrincipal,
     promotion_id: int,
     is_active: bool,
+    commit: bool = True,
 ) -> Promotion:
     _require_campaign_admin(principal)
     if not isinstance(is_active, bool):
@@ -642,7 +651,10 @@ def set_promotion_active(
             "Free-delivery campaigns cannot be activated without a real delivery-fee calculation.",
         )
     promotion.is_active = is_active
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(promotion)
     return promotion
 

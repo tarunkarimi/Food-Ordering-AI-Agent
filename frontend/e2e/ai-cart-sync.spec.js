@@ -38,6 +38,10 @@ test("AI cart changes refresh from backend state and match the customer cart", a
       await route.fulfill({ json: USER });
       return;
     }
+    if (path === "/api/offers" && method === "GET") {
+      await route.fulfill({ json: { offers: [] } });
+      return;
+    }
     if (path === "/menu-api/" && method === "GET") {
       await route.fulfill({ json: { restaurant_name: "AI Cart Kitchen", subdomain: "test", items: [ITEM] } });
       return;

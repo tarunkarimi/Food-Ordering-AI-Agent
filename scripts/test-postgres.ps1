@@ -355,12 +355,39 @@ function Stop-TestDatabase {
     Write-Output "Disposable PostgreSQL stopped; its container and data volume remain intact."
 }
 
+function Restore-TestContainerState($OriginalSnapshot) {
+    $current = Assert-OwnedContainer
+    Assert-SameContainerSnapshot $OriginalSnapshot $current
+    if ($OriginalSnapshot.Running -and -not $current.Running) {
+        $null = Invoke-DockerRead @("start", $ContainerName)
+        if ($script:DockerExitCode -ne 0) {
+            throw "The original running state of the disposable PostgreSQL container could not be restored."
+        }
+    } elseif (-not $OriginalSnapshot.Running -and $current.Running) {
+        $null = Invoke-DockerRead @("stop", $ContainerName)
+        if ($script:DockerExitCode -ne 0) {
+            throw "The original stopped state of the disposable PostgreSQL container could not be restored."
+        }
+    }
+    $restored = Assert-OwnedContainer
+    Assert-SameContainerSnapshot $OriginalSnapshot $restored
+    if ($restored.Running -ne $OriginalSnapshot.Running) {
+        throw "The disposable PostgreSQL running state was not restored."
+    }
+}
+
 function Run-DatabaseTests {
     if (-not (Test-Path -LiteralPath $BackendPython) -or -not (Test-Path -LiteralPath $BackendAlembic) -or -not (Test-Path -LiteralPath $CredentialHelper)) {
         throw "The backend virtual environment is missing. Create it using backend/TESTING.md before running DB tests."
     }
-    Start-TestDatabase
-    Verify-TestDatabase
+    $initialSnapshot = Assert-OwnedContainer
+    try {
+        Start-TestDatabase
+        Verify-TestDatabase
+    } catch {
+        Restore-TestContainerState $initialSnapshot
+        throw
+    }
 
     $password = Get-LocalPassword
     $escapedPassword = [Uri]::EscapeDataString($password)
@@ -406,6 +433,18 @@ function Run-DatabaseTests {
         try {
         & $BackendAlembic upgrade head
         if ($LASTEXITCODE -ne 0) { throw "Menu backend migration failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic downgrade 0006_loyalty_pricing_adjustments
+        if ($LASTEXITCODE -ne 0) { throw "Menu lifecycle migration downgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Menu lifecycle migration re-upgrade failed with exit code $LASTEXITCODE." }
+        } finally { Pop-Location }
+
+        Push-Location $BackendDirectory
+        try {
+        & $BackendAlembic downgrade 0020_promo_discount_cap
+        if ($LASTEXITCODE -ne 0) { throw "Backend lifecycle migration downgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Backend lifecycle migration re-upgrade failed with exit code $LASTEXITCODE." }
         } finally { Pop-Location }
 
     $DatabaseTestFiles = @(
@@ -415,6 +454,9 @@ function Run-DatabaseTests {
         "tests/test_chat_cart_service.py",
         "tests/test_chat_delivery_address.py",
         "tests/test_customer_engagement_api.py",
+        "tests/test_auth_me.py",
+        "tests/test_operations_api.py",
+        "tests/test_operations_service.py",
         "tests/test_promotions_service.py",
         "tests/test_promotions_api.py",
         "tests/test_chat_agent_service.py",
@@ -445,8 +487,7 @@ function Run-DatabaseTests {
     } finally {
         $identityCheckFailed = $false
         try {
-            $finalSnapshot = Assert-OwnedContainer
-            Assert-SameContainerSnapshot $script:LastStartSnapshot $finalSnapshot
+            Restore-TestContainerState $initialSnapshot
         } catch {
             $identityCheckFailed = $true
         }

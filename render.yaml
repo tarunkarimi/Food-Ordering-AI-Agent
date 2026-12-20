@@ -42,10 +42,13 @@ services:
     envVars:
       - key: MENU_DATABASE_URL
         sync: false
-      - key: MENU_MIGRATION_DATABASE_URL
-        sync: false
       - key: MENU_SERVICE_API_KEY
         sync: false
+      - key: FRONTEND_ORIGINS
+        fromService:
+          type: web
+          name: food-ordering-frontend
+          envVarKey: RENDER_EXTERNAL_URL
 
   - type: web
     runtime: static

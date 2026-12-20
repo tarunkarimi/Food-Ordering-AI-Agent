@@ -21,6 +21,7 @@ from main import app
 from order_storage import (
     IdempotencyConflict,
     MenuOrder,
+    MenuOrderLifecycleEvent,
     OrderStorageUnavailable,
     PostgresOrderRepository,
     request_fingerprint,
@@ -266,3 +267,77 @@ def test_concurrent_cancellation_preserves_cancelled_state(order_context):
     assert repository.get_order(
         created["order_id"], user_id=user_id, subdomain="test"
     )["status"] == "cancelled"
+
+
+def test_concurrent_delivery_claim_is_locked_and_idempotent(order_context):
+    repository, user_id = order_context
+    order, _ = repository.create_order(payload(user_id))
+    repository.transition_order(
+        order["order_id"],
+        user_id=user_id,
+        subdomain="test",
+        expected_status="confirmed",
+        target_status="preparing",
+        actor_user_id="restaurant-operator",
+        actor_role="restaurant_partner",
+        idempotency_key="restaurant-preparing-001",
+    )
+    repository.transition_order(
+        order["order_id"],
+        user_id=user_id,
+        subdomain="test",
+        expected_status="preparing",
+        target_status="ready_for_pickup",
+        actor_user_id="restaurant-operator",
+        actor_role="restaurant_partner",
+        idempotency_key="restaurant-ready-0001",
+    )
+
+    def claim(partner_id):
+        independent = PostgresOrderRepository()
+        try:
+            return independent.transition_order(
+                order["order_id"],
+                user_id=user_id,
+                subdomain="test",
+                expected_status="ready_for_pickup",
+                target_status="assigned_to_delivery",
+                actor_user_id=partner_id,
+                actor_role="delivery_partner",
+                idempotency_key=f"delivery-claim-{partner_id}",
+            )
+        except IdempotencyConflict:
+            return None
+        finally:
+            independent.engine.dispose()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, ("courier-one", "courier-two")))
+
+    winners = [result for result in results if result is not None]
+    assert len(winners) == 1
+    claimed = winners[0]
+    assert claimed["status"] == "assigned_to_delivery"
+    assert claimed["delivery_partner_user_id"] in {"courier-one", "courier-two"}
+
+    winner_id = claimed["delivery_partner_user_id"]
+    winner_key = f"delivery-claim-{winner_id}"
+    replay = repository.transition_order(
+        order["order_id"],
+        user_id=user_id,
+        subdomain="test",
+        expected_status="ready_for_pickup",
+        target_status="assigned_to_delivery",
+        actor_user_id=winner_id,
+        actor_role="delivery_partner",
+        idempotency_key=winner_key,
+    )
+    assert replay["status"] == "assigned_to_delivery"
+    with repository.sessions() as session:
+        events = session.scalars(
+            select(MenuOrderLifecycleEvent).where(
+                MenuOrderLifecycleEvent.order_id == order["order_id"],
+                MenuOrderLifecycleEvent.to_status == "assigned_to_delivery",
+            )
+        ).all()
+    assert len(events) == 1

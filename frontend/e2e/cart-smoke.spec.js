@@ -86,6 +86,16 @@ test("authenticated user can add, retain, and remove a menu item", async ({
       return;
     }
 
+    if (pathname === "/api/offers" && request.method() === "GET") {
+      intercepted.add("offers");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ offers: [] }),
+      });
+      return;
+    }
+
     if (
       url.searchParams.get("subdomain") === "test" &&
       !pathname.includes("/api/")
@@ -307,6 +317,7 @@ test("authenticated user can add, retain, and remove a menu item", async ({
     "cart-remove",
     "cart-state",
     "menu",
+    "offers",
   ]);
   expect(stateSessions.length).toBeGreaterThanOrEqual(4);
   expect(new Set(stateSessions.map(({ sessionId }) => sessionId)).size).toBe(1);

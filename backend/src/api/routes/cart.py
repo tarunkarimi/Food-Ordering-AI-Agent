@@ -1181,11 +1181,12 @@ def cancel_authenticated_order(
         ) from exc
 
     try:
-        update_order_history_status(
+        reconciled_order = update_order_history_status(
             db,
             user_id=auth.user.id,
             order_id=order["order_id"],
             status="cancelled",
+            commit=False,
         )
         reverse_order_points(
             db,
@@ -1193,10 +1194,12 @@ def cancel_authenticated_order(
             order_id=order["order_id"],
             lifecycle_status="cancelled",
         )
+        if reconciled_order is None:
+            raise ValueError("The order disappeared during cancellation reconciliation.")
         cancellation_result = {
-        "success": True,
-        "order_id": order["order_id"],
-        "status": "cancelled",
+            "success": True,
+            "order_id": order["order_id"],
+            "status": "cancelled",
         }
         mark_operation_complete(db, operation, response=cancellation_result)
         log_event(logger, "cancellation.reconciliation_succeeded", operation_id=operation.id)

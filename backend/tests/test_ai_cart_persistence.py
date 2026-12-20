@@ -252,6 +252,7 @@ def test_ai_tool_mutations_do_not_cross_user_boundaries(request):
 
 def test_ai_place_order_success_clears_persistent_cart(request):
     user_id, access_token = _create_authenticated_user(request)
+    order_id = f"ai-order-{user_id}"
 
     state = _authenticated_state(
         user_id,
@@ -263,7 +264,7 @@ def test_ai_place_order_success_clears_persistent_cart(request):
     _persist_state_cart(state)
 
     successful_order = {
-        "order_id": "ai-order-001",
+        "order_id": order_id,
         "status": "confirmed",
         "subtotal": 440.0,
     }
@@ -284,7 +285,7 @@ def test_ai_place_order_success_clears_persistent_cart(request):
         )
 
     assert result["cart"].items == []
-    assert result["orderId"] == "ai-order-001"
+    assert result["orderId"] == order_id
     assert result["order_status"] == "confirmed"
 
     _persist_state_cart(result)
@@ -298,7 +299,7 @@ def test_ai_place_order_success_clears_persistent_cart(request):
         order_history = db.scalar(
             select(OrderHistory).where(
                 OrderHistory.user_id == user_id,
-                OrderHistory.order_id == "ai-order-001",
+                OrderHistory.order_id == order_id,
             )
         )
         assert order_history is not None
@@ -313,7 +314,7 @@ def test_ai_place_order_success_clears_persistent_cart(request):
     )
     assert history_response.status_code == 200
     assert any(
-        order["order_id"] == "ai-order-001"
+        order["order_id"] == order_id
         for order in history_response.json()["orders"]
     )
 
@@ -356,6 +357,7 @@ def test_ai_place_order_failure_preserves_persistent_cart(request):
 
 def test_ai_checkout_retry_reuses_intent_and_persists_one_order(request):
     user_id, _ = _create_authenticated_user(request)
+    order_id = f"ai-order-retry-{user_id}"
     state = _authenticated_state(user_id, make_cart(2))
     state = _review_and_confirm(state, "ai-place-retry")
     _persist_state_cart(state)
@@ -363,7 +365,7 @@ def test_ai_checkout_retry_reuses_intent_and_persists_one_order(request):
     response = Mock()
     response.raise_for_status.return_value = None
     response.json.return_value = {
-        "order_id": "ai-order-retry-001",
+        "order_id": order_id,
         "status": "confirmed",
         "subtotal": 440.0,
     }
@@ -387,7 +389,7 @@ def test_ai_checkout_retry_reuses_intent_and_persists_one_order(request):
     assert isinstance(first_headers.get("X-Menu-Service-Key"), str)
     assert len(first_headers["X-Menu-Service-Key"]) >= 32
     assert mock_post.call_args_list[0].kwargs["json"] == mock_post.call_args_list[1].kwargs["json"]
-    assert retried["orderId"] == "ai-order-retry-001"
+    assert retried["orderId"] == order_id
     assert retried["order_history_persisted"] is True
     assert retried["cart"].items == []
 
@@ -396,7 +398,7 @@ def test_ai_checkout_retry_reuses_intent_and_persists_one_order(request):
             db.scalars(
                 select(OrderHistory).where(
                     OrderHistory.user_id == user_id,
-                    OrderHistory.order_id == "ai-order-retry-001",
+                    OrderHistory.order_id == order_id,
                 )
             )
         )

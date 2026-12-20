@@ -66,30 +66,87 @@ calculation exists.
 
 ## Campaign administration
 
-The promotion service supports create, edit, activation/deactivation, coupon
-code, discount, validity, minimum/maximum, redemption-limit, and
-platform/restaurant-scope rules. Its functions require an internal
-`PromotionAdminPrincipal` carrying `promotion:manage`.
+Campaign administration is exposed only through authenticated,
+database-backed `administrator` role assignments:
 
-The application currently has no trusted admin role/permission provider.
-There is deliberately no public campaign-management API and no way to
-construct an admin principal from a customer session. The service is a
-protected foundation only; connecting it to a real administrator identity and
-authorization workflow is deferred until that architecture exists.
+- `GET /api/operations/admin/campaigns` lists campaigns, redemption counts,
+  and recent mutation-audit records.
+- `POST /api/operations/admin/campaigns` creates an inactive campaign.
+- `PATCH /api/operations/admin/campaigns/{id}` edits campaign terms.
+- `PATCH /api/operations/admin/campaigns/{id}/activation` activates or
+  deactivates it.
+- `GET /api/operations/admin/stats` returns high-level order/campaign/
+  redemption counts.
+
+The campaign fields include coupon code, percentage/flat discount, active
+window, minimum order, maximum discount, global and per-customer limits,
+first-order eligibility, and platform/restaurant ownership. Free-delivery
+campaigns cannot be activated while checkout has no real delivery-fee
+calculation. Every create, edit, activate, and deactivate action writes an
+audit record in the same database transaction as its campaign mutation.
+
+Roles live in `user_role_assignments`; customers are implicit and receive no
+operations permissions. `restaurant_partner` assignments require an exact
+restaurant subdomain. Delivery-partner and administrator assignments are
+global. There is intentionally no public role-grant API. A trusted operator
+must verify the account and restaurant before provisioning assignments using
+the application database's controlled administrative access. Do not grant a
+role based on a client-supplied claim. The API re-reads active assignments on
+each request and scopes restaurant orders to the assigned tenant.
 
 ## Loyalty earning lifecycle
 
 `award_completed_order_points` is a reusable idempotent service. It checks
 both the supplied event status and the persisted order status, accepts only
 verified `completed` or `delivered` orders, and writes one ledger entry per
-order. It must be invoked by a trusted lifecycle event consumer, not by an
-order request or customer endpoint.
+order. It is now called only after an authorized delivery partner records the
+`delivered` transition and the menu-order service confirms that transition.
+The customer and menu services persist idempotent lifecycle events; retries
+use the original `Idempotency-Key` to reconcile a menu-service success if the
+main-backend transaction did not commit. The loyalty entry is committed with
+the main-backend delivery event. Order creation, restaurant acceptance, and
+unverified payment attempts do not earn points.
 
-The current order lifecycle records `confirmed` or `cancelled`; it does not
-emit a genuine completed/delivered event. Therefore earning is not wired to
-production order flow and no points are awarded on order creation,
-confirmation, or payment attempts. The event producer/consumer integration
-remains dependent on Batch 9's order-lifecycle work.
+There is no payment verification or refund lifecycle in this release. A
+delivered event is an authenticated delivery-partner attestation, not a
+payment-provider confirmation.
+
+## Order lifecycle, fulfilment, and tracking
+
+The menu backend owns persistent order status and locks each order row for a
+transition. The main backend verifies the session's active role, tenant scope,
+and allowed transition before calling the menu backend with its private
+service key. Only the server-to-server lifecycle route is exposed by the menu
+service.
+
+Supported transitions:
+
+- Customer: `confirmed` to `cancelled` (legacy cancellation is also written
+  into the lifecycle ledger).
+- Restaurant partner: `confirmed` to `preparing` or `rejected`, then
+  `preparing` to `ready_for_pickup`.
+- Delivery partner: claim `ready_for_pickup`, accept the assignment, mark
+  `picked_up`, `out_for_delivery`, and finally `delivered`.
+
+The delivery assignment has a unique order constraint, and claim transitions
+lock the order before inserting the assignment. Only the assigned partner may
+advance it. The delivery dashboard hides a customer's address until the order
+is assigned to that partner. Restaurant dashboards are scoped to their
+assigned subdomains. The customer's order-detail endpoint returns an
+append-only status timeline for orders owned by that customer. PostgreSQL
+concurrency behavior still requires validation against an authorized isolated
+database.
+
+Review eligibility remains tied to persisted `completed`/`delivered` order
+status and existing ownership/duplicate-review constraints. Loyalty awards
+are idempotent and recorded in the existing ledger.
+
+The main and menu databases cannot share one ACID transaction. The workflow
+uses a local lifecycle outbox and sends the same idempotency key when
+synchronizing with the menu service; expired processing leases can be
+reclaimed by the worker. Delivery across the two databases is eventual and
+has not been verified against PostgreSQL in this environment. It does not
+claim distributed two-phase commit.
 
 ## AI assistant
 
@@ -102,23 +159,38 @@ apply offers or spend points.
 From `backend`, run the isolated service tests:
 
 ```powershell
-python -m pytest tests/test_promotions_service.py -q
+python -m pytest tests/test_promotions_service.py tests/test_operations_service.py -q
 ```
 
-From `menu-backend`, run the menu API and storage tests:
+From `menu-backend`, run the API/unit tests:
 
 ```powershell
 python -m pytest test_main.py -q
 ```
 
-Authenticated API, checkout, locking, and migration checks use the repository's
-guarded disposable PostgreSQL workflow from the project root:
+Authenticated API, checkout, migration-upgrade/downgrade, and PostgreSQL
+concurrency checks use the repository's guarded disposable PostgreSQL workflow
+from the project root:
 
 ```powershell
 .\scripts\test-postgres.ps1 -Action RunDbTests
 ```
 
-Verify the designated container, loopback binding, database identity, and
-password authentication before database operations. Preserve the existing
-container and volume; if the container was stopped before the test, stop it
-again afterward. Do not use production database credentials or resources.
+This workflow verifies the designated container, loopback binding, database
+identity, and password authentication; upgrades and round-trips both new
+migrations; runs backend/menu tests and menu PostgreSQL persistence tests; and
+restores the container to its original running/stopped state. It never uses
+production database credentials or resources. Frontend checks are:
+
+```powershell
+cd frontend
+npm run lint
+npm run build
+npm run test:checkout-state
+```
+
+Batch 9 feature status: persistent trusted roles, restaurant/delivery
+dashboards, customer tracking, campaign administration, and delivered-order
+loyalty earning are implemented. Role assignments still require trusted
+operator provisioning; there is no self-service role management or payment/
+refund integration.

@@ -350,7 +350,9 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
   await page.getByRole("button", { name: "SYNTHETIC-ROUTE-ORDER-001" }).click();
   await expect(page).toHaveURL(/\/orders\/SYNTHETIC-ROUTE-ORDER-001$/);
   await page.getByRole("button", { name: "Cancel order" }).click();
-  await expect(page.getByText("cancelled", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Order tracking" }).getByText("cancelled", { exact: true }),
+  ).toBeVisible();
 
   await page.getByRole("link", { name: "Profile", exact: true }).click();
   await expect(page).toHaveURL(/\/profile$/);

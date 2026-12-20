@@ -1,0 +1,417 @@
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { apiRequest } from "../auth/auth";
+import { OrderStatus } from "./CustomerPages";
+
+function messageFrom(data, fallback) {
+  const detail = data?.detail;
+  return typeof detail === "string" ? detail : detail?.message || fallback;
+}
+
+async function requestJson(path, options) {
+  const response = await apiRequest(path, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(messageFrom(data, "The request could not be completed."));
+  return data;
+}
+
+async function fetchRestaurantOperations(subdomain) {
+  const query = `subdomain=${encodeURIComponent(subdomain)}`;
+  const [orderData, statsData] = await Promise.all([
+    requestJson(`/api/operations/restaurant/orders?${query}`),
+    requestJson(`/api/operations/restaurant/stats?${query}`),
+  ]);
+  return { orderData, statsData };
+}
+
+async function fetchDeliveryOperations() {
+  const [orderData, statsData] = await Promise.all([
+    requestJson("/api/operations/delivery/orders"),
+    requestJson("/api/operations/delivery/stats"),
+  ]);
+  return { orderData, statsData };
+}
+
+async function fetchCampaignOperations() {
+  const [campaignData, statsData, orderData] = await Promise.all([
+    requestJson("/api/operations/admin/campaigns"),
+    requestJson("/api/operations/admin/stats"),
+    requestJson("/api/operations/admin/orders?limit=20"),
+  ]);
+  return { campaignData, statsData, orderData };
+}
+
+function idempotencyKey() {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return `ops:${uuid || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`;
+}
+
+function OperationsHeading({ kicker, title, description, onRefresh, loading }) {
+  return (
+    <div className="page-heading ops-heading">
+      <p className="eyebrow">{kicker}</p>
+      <h1>{title}</h1>
+      <p>{description}</p>
+      <button className="secondary-action" type="button" onClick={onRefresh} disabled={loading}>
+        <RefreshCw size={15} /> Refresh
+      </button>
+    </div>
+  );
+}
+
+function ErrorNotice({ error }) {
+  return error ? <div className="page-error" role="alert">{error}</div> : null;
+}
+
+function statusActions(order, actions) {
+  const status = String(order.status || "").toLowerCase();
+  if (status === "confirmed") {
+    return [
+      ["preparing", "Start preparing"],
+      ["rejected", "Reject order"],
+    ].map(([target, label]) => (
+      <button key={target} className={target === "rejected" ? "text-action" : "primary-action"} type="button" onClick={() => actions(order, target)}>{label}</button>
+    ));
+  }
+  if (status === "preparing") {
+    return <button className="primary-action" type="button" onClick={() => actions(order, "ready_for_pickup")}>Ready for pickup</button>;
+  }
+  return null;
+}
+
+export function RestaurantOperationsPage({ user }) {
+  const scopes = (user?.roles || [])
+    .filter((entry) => entry.role === "restaurant_partner" && entry.restaurant_subdomain)
+    .map((entry) => entry.restaurant_subdomain);
+  const [subdomain, setSubdomain] = useState(scopes[0] || "");
+  const [orders, setOrders] = useState([]);
+  const [stats, setStats] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState("");
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    if (!subdomain) return;
+    try {
+      const { orderData, statsData } = await fetchRestaurantOperations(subdomain);
+      setOrders(orderData.orders || []);
+      setStats(statsData);
+    } catch (loadError) {
+      setError(loadError.message || "Restaurant orders are unavailable.");
+    } finally {
+      setLoading(false);
+    }
+  }, [subdomain]);
+
+  const refresh = useCallback(() => {
+    setLoading(true);
+    setError("");
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!subdomain) return undefined;
+    let active = true;
+    fetchRestaurantOperations(subdomain)
+      .then(({ orderData, statsData }) => {
+        if (!active) return;
+        setOrders(orderData.orders || []);
+        setStats(statsData);
+      })
+      .catch((loadError) => {
+        if (active) setError(loadError.message || "Restaurant orders are unavailable.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [subdomain]);
+
+  async function transition(order, target) {
+    setPending(order.order_id);
+    setError("");
+    try {
+      await requestJson(
+        `/api/operations/restaurant/orders/${encodeURIComponent(order.order_id)}/transition?subdomain=${encodeURIComponent(subdomain)}`,
+        {
+          method: "POST",
+          headers: { "Idempotency-Key": idempotencyKey() },
+          body: JSON.stringify({ status: target }),
+        },
+      );
+      await load();
+    } catch (actionError) {
+      setError(actionError.message || "The order status could not be changed.");
+    } finally {
+      setPending("");
+    }
+  }
+
+  return (
+    <section className="ops-page">
+      <OperationsHeading kicker="RESTAURANT OPERATIONS" title="Fulfilment dashboard" description="Review orders for your assigned restaurant and record verified preparation milestones." onRefresh={refresh} loading={loading || !subdomain} />
+      {scopes.length > 1 && <label className="ops-scope-picker">Restaurant<select value={subdomain} onChange={(event) => { setLoading(true); setError(""); setSubdomain(event.target.value); }}>{scopes.map((scope) => <option key={scope} value={scope}>{scope}</option>)}</select></label>}
+      <ErrorNotice error={error} />
+      {stats && <div className="ops-metrics"><article><strong>{stats.total_orders}</strong><span>Total orders</span></article>{Object.entries(stats.by_status || {}).map(([key, value]) => <article key={key}><strong>{value}</strong><span>{key.replaceAll("_", " ")}</span></article>)}</div>}
+      {!subdomain ? <p className="ops-empty">No restaurant is assigned to this account.</p> : loading ? <p role="status">Loading restaurant orders…</p> : orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><p>{order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)} · {order.created_at ? new Date(order.created_at).toLocaleString() : "Time unavailable"}</p>{order.delivery_address && <p>Deliver to {order.delivery_address.recipient_name}, {order.delivery_address.city}</p>}<div className="ops-order-actions">{pending === order.order_id ? <span role="status">Updating…</span> : statusActions(order, transition)}</div></article>)}</div> : !error && <p className="ops-empty">No orders are currently assigned to this restaurant.</p>}
+    </section>
+  );
+}
+
+export function DeliveryOperationsPage() {
+  const [orders, setOrders] = useState([]);
+  const [stats, setStats] = useState({ active: 0, delivered: 0, total: 0 });
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState("");
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const { orderData, statsData } = await fetchDeliveryOperations();
+      setOrders(orderData.orders || []);
+      setStats(statsData);
+    } catch (loadError) {
+      setError(loadError.message || "Delivery tasks are unavailable.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refresh = useCallback(() => {
+    setLoading(true);
+    setError("");
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    fetchDeliveryOperations()
+      .then(({ orderData, statsData }) => {
+        if (!active) return;
+        setOrders(orderData.orders || []);
+        setStats(statsData);
+      })
+      .catch((loadError) => {
+        if (active) setError(loadError.message || "Delivery tasks are unavailable.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  async function transition(order, action) {
+    setPending(order.order_id);
+    setError("");
+    const claimOrAccept = action === "claim" || action === "accept";
+    const endpoint = action === "claim"
+      ? "claim"
+      : action === "accept"
+        ? "accept"
+        : "transition";
+    try {
+      await requestJson(
+        `/api/operations/delivery/orders/${encodeURIComponent(order.order_id)}/${endpoint}`,
+        {
+          method: "POST",
+          headers: { "Idempotency-Key": idempotencyKey() },
+          ...(claimOrAccept ? {} : { body: JSON.stringify({ status: action }) }),
+        },
+      );
+      await load();
+    } catch (actionError) {
+      setError(actionError.message || "The delivery status could not be changed.");
+    } finally {
+      setPending("");
+    }
+  }
+
+  function actions(order) {
+    if (order.available_to_claim) return <button className="primary-action" type="button" onClick={() => transition(order, "claim")}>Claim delivery</button>;
+    if (order.status === "assigned_to_delivery") return <button className="primary-action" type="button" onClick={() => transition(order, "accept")}>Accept delivery</button>;
+    if (order.status === "delivery_accepted") return <button className="primary-action" type="button" onClick={() => transition(order, "picked_up")}>Mark picked up</button>;
+    if (order.status === "picked_up") return <button className="primary-action" type="button" onClick={() => transition(order, "out_for_delivery")}>Start delivery</button>;
+    if (order.status === "out_for_delivery") return <button className="primary-action" type="button" onClick={() => transition(order, "delivered")}>Confirm delivered</button>;
+    return null;
+  }
+
+  return (
+    <section className="ops-page">
+      <OperationsHeading kicker="DELIVERY OPERATIONS" title="Delivery dashboard" description="Claim eligible pickups and update only the delivery milestones assigned to you." onRefresh={refresh} loading={loading} />
+      <div className="ops-metrics"><article><strong>{stats.active}</strong><span>Active assignments</span></article><article><strong>{stats.delivered}</strong><span>Delivered</span></article><article><strong>{stats.total}</strong><span>Total assignments</span></article></div>
+      <ErrorNotice error={error} />
+      {loading ? <p role="status">Loading delivery tasks…</p> : orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><p>{order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)}</p>{order.available_to_claim ? <p>Pickup and delivery details are shown after claiming this order.</p> : order.delivery_address && <address>{order.delivery_address.recipient_name}<br />{order.delivery_address.house_building}, {order.delivery_address.street_locality}<br />{order.delivery_address.city}, {order.delivery_address.state} {order.delivery_address.postal_code}<br />{order.delivery_address.phone}</address>}<div className="ops-order-actions">{pending === order.order_id ? <span role="status">Updating…</span> : actions(order)}</div></article>)}</div> : !error && <p className="ops-empty">No eligible or assigned deliveries right now.</p>}
+    </section>
+  );
+}
+
+const EMPTY_CAMPAIGN = {
+  code: "",
+  description: "",
+  promotion_type: "percentage",
+  amount: "",
+  owner_type: "platform",
+  restaurant_subdomain: "",
+  starts_at: "",
+  ends_at: "",
+  min_order_value: "0",
+  max_discount: "",
+  max_redemptions: "",
+  per_customer_limit: "",
+  first_order_only: false,
+};
+
+function campaignPayload(form) {
+  const optionalNumber = (value) => value === "" ? null : Number(value);
+  const optionalDate = (value) => value === "" ? null : new Date(value).toISOString();
+  return {
+    ...form,
+    amount: Number(form.amount),
+    min_order_value: Number(form.min_order_value || 0),
+    max_discount: optionalNumber(form.max_discount),
+    max_redemptions: optionalNumber(form.max_redemptions),
+    per_customer_limit: optionalNumber(form.per_customer_limit),
+    restaurant_subdomain: form.owner_type === "restaurant" ? form.restaurant_subdomain.trim() : null,
+    starts_at: optionalDate(form.starts_at),
+    ends_at: optionalDate(form.ends_at),
+  };
+}
+
+export function CampaignAdminPage() {
+  const [campaigns, setCampaigns] = useState([]);
+  const [orders, setOrders] = useState([]);
+  const [audit, setAudit] = useState([]);
+  const [stats, setStats] = useState({ orders: 0, campaigns: 0, redemptions: 0 });
+  const [form, setForm] = useState(EMPTY_CAMPAIGN);
+  const [editingId, setEditingId] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const { campaignData, statsData, orderData } = await fetchCampaignOperations();
+      setCampaigns(campaignData.campaigns || []);
+      setAudit(campaignData.audit || []);
+      setOrders(orderData.orders || []);
+      setStats(statsData);
+    } catch (loadError) {
+      setError(loadError.message || "Campaign administration is unavailable.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refresh = useCallback(() => {
+    setLoading(true);
+    setError("");
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    fetchCampaignOperations()
+      .then(({ campaignData, statsData, orderData }) => {
+        if (!active) return;
+        setCampaigns(campaignData.campaigns || []);
+        setAudit(campaignData.audit || []);
+        setOrders(orderData.orders || []);
+        setStats(statsData);
+      })
+      .catch((loadError) => {
+        if (active) setError(loadError.message || "Campaign administration is unavailable.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  function updateForm(field, value) {
+    setForm((current) => ({ ...current, [field]: value }));
+  }
+
+  function editCampaign(campaign) {
+    setEditingId(campaign.id);
+    setForm({
+      ...EMPTY_CAMPAIGN,
+      ...campaign,
+      amount: campaign.amount,
+      min_order_value: campaign.min_order_value,
+      max_discount: campaign.max_discount || "",
+      max_redemptions: campaign.max_redemptions || "",
+      per_customer_limit: campaign.per_customer_limit || "",
+      starts_at: campaign.starts_at ? campaign.starts_at.slice(0, 16) : "",
+      ends_at: campaign.ends_at ? campaign.ends_at.slice(0, 16) : "",
+    });
+  }
+
+  async function saveCampaign(event) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    const payload = campaignPayload(form);
+    if (editingId) delete payload.is_active;
+    try {
+      await requestJson(
+        editingId
+          ? `/api/operations/admin/campaigns/${editingId}`
+          : "/api/operations/admin/campaigns",
+        {
+          method: editingId ? "PATCH" : "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      setEditingId(null);
+      setForm(EMPTY_CAMPAIGN);
+      await load();
+    } catch (saveError) {
+      setError(saveError.message || "Campaign could not be saved.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function toggleCampaign(campaign) {
+    setError("");
+    try {
+      await requestJson(`/api/operations/admin/campaigns/${campaign.id}/activation`, {
+        method: "PATCH",
+        body: JSON.stringify({ is_active: !campaign.is_active }),
+      });
+      await load();
+    } catch (activationError) {
+      setError(activationError.message || "Campaign activation could not be changed.");
+    }
+  }
+
+  return (
+    <section className="ops-page campaign-admin-page">
+      <OperationsHeading kicker="ADMINISTRATION" title="Campaign management" description="Configure coupon terms, schedule campaigns, and review the mutation audit trail." onRefresh={refresh} loading={loading} />
+      <div className="ops-metrics"><article><strong>{stats.orders}</strong><span>Orders</span></article><article><strong>₹{Number(stats.order_value || 0).toFixed(2)}</strong><span>Recorded order value</span></article><article><strong>{stats.campaigns}</strong><span>Campaigns</span></article><article><strong>{stats.redemptions}</strong><span>Redemptions</span></article></div>
+      <ErrorNotice error={error} />
+      <section className="ops-section"><h2>Platform orders</h2>{orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card ops-order-title" key={order.order_id}><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong><p>{order.created_at ? new Date(order.created_at).toLocaleString() : "Time unavailable"} · {order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)}</p></div><OrderStatus status={order.status} /></article>)}</div> : !loading && <p className="ops-empty">No platform orders are available.</p>}</section>
+      <form className="campaign-form" onSubmit={saveCampaign}>
+        <h2>{editingId ? "Edit campaign" : "Create campaign"}</h2>
+        <div className="campaign-form-grid">
+          <label>Coupon code<input required maxLength={64} value={form.code} onChange={(event) => updateForm("code", event.target.value.toUpperCase())} /></label>
+          <label>Description<input required maxLength={2000} value={form.description} onChange={(event) => updateForm("description", event.target.value)} /></label>
+          <label>Discount type<select value={form.promotion_type} onChange={(event) => updateForm("promotion_type", event.target.value)}><option value="percentage">Percentage</option><option value="flat">Flat amount</option><option value="free_delivery">Free delivery (inactive only)</option></select></label>
+          <label>Discount amount<input required type="number" min="0" step="0.01" value={form.amount} onChange={(event) => updateForm("amount", event.target.value)} /></label>
+          <label>Campaign scope<select value={form.owner_type} onChange={(event) => updateForm("owner_type", event.target.value)}><option value="platform">Platform</option><option value="restaurant">Restaurant</option></select></label>
+          {form.owner_type === "restaurant" && <label>Restaurant subdomain<input required value={form.restaurant_subdomain || ""} onChange={(event) => updateForm("restaurant_subdomain", event.target.value)} /></label>}
+          <label>Starts at<input type="datetime-local" value={form.starts_at || ""} onChange={(event) => updateForm("starts_at", event.target.value)} /></label>
+          <label>Ends at<input type="datetime-local" value={form.ends_at || ""} onChange={(event) => updateForm("ends_at", event.target.value)} /></label>
+          <label>Minimum order value<input type="number" min="0" step="0.01" value={form.min_order_value} onChange={(event) => updateForm("min_order_value", event.target.value)} /></label>
+          <label>Maximum discount<input type="number" min="0" step="0.01" value={form.max_discount} onChange={(event) => updateForm("max_discount", event.target.value)} /></label>
+          <label>Global redemption limit<input type="number" min="1" step="1" value={form.max_redemptions} onChange={(event) => updateForm("max_redemptions", event.target.value)} /></label>
+          <label>Per-customer limit<input type="number" min="1" step="1" value={form.per_customer_limit} onChange={(event) => updateForm("per_customer_limit", event.target.value)} /></label>
+          <label className="campaign-checkbox"><input type="checkbox" checked={Boolean(form.first_order_only)} onChange={(event) => updateForm("first_order_only", event.target.checked)} />First order only</label>
+        </div>
+        <div className="ops-order-actions"><button className="primary-action" type="submit" disabled={saving}>{saving ? "Saving…" : editingId ? "Save changes" : "Create inactive campaign"}</button>{editingId && <button className="secondary-action" type="button" onClick={() => { setEditingId(null); setForm(EMPTY_CAMPAIGN); }}>Cancel edit</button>}</div>
+      </form>
+      <section className="ops-section"><h2>Campaigns</h2>{loading ? <p role="status">Loading campaigns…</p> : campaigns.length ? <div className="ops-order-list">{campaigns.map((campaign) => <article className="ops-order-card" key={campaign.id}><div className="ops-order-title"><div><p className="eyebrow">{campaign.owner_type}{campaign.restaurant_subdomain ? ` · ${campaign.restaurant_subdomain}` : ""}</p><strong>{campaign.code}</strong></div><span className={`campaign-state${campaign.is_active ? " is-active" : ""}`}>{campaign.is_active ? "Active" : "Inactive"}</span></div><p>{campaign.description}</p><p>{campaign.promotion_type}: {campaign.amount} · minimum {campaign.min_order_value} · redemptions {Object.values(campaign.redemptions || {}).reduce((sum, count) => sum + count, 0)}</p><p>Valid {campaign.starts_at ? new Date(campaign.starts_at).toLocaleString() : "any time"} – {campaign.ends_at ? new Date(campaign.ends_at).toLocaleString() : "no end date"}</p><div className="ops-order-actions"><button className="secondary-action" type="button" onClick={() => editCampaign(campaign)}>Edit</button><button className="primary-action" type="button" onClick={() => void toggleCampaign(campaign)}>{campaign.is_active ? "Deactivate" : "Activate"}</button></div></article>)}</div> : !error && <p className="ops-empty">No campaigns exist yet.</p>}</section>
+      <section className="ops-section"><h2>Recent campaign audit</h2>{audit.length ? <ul className="campaign-audit-list">{audit.map((entry) => <li key={entry.id}><span>{entry.action} campaign {entry.promotion_id ?? "removed"}</span><small>{new Date(entry.created_at).toLocaleString()}</small></li>)}</ul> : <p className="ops-empty">No campaign changes recorded.</p>}</section>
+    </section>
+  );
+}

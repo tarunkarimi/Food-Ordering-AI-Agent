@@ -92,6 +92,9 @@ def has_role(
         UserRoleAssignment.is_active.is_(True),
     ]
     if role == "restaurant_partner":
+        conditions[-2] = UserRoleAssignment.role.in_(
+            {"restaurant_partner", "restaurant_owner", "restaurant_manager"}
+        )
         conditions.append(
             UserRoleAssignment.restaurant_subdomain == restaurant_subdomain
         )

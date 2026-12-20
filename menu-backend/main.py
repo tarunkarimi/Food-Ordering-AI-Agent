@@ -892,6 +892,9 @@ def create_order(
             detail="Restaurant or subdomain is invalid",
         )
 
+    if not menu.get("is_active", True) or menu.get("operational_status", "active") != "active" or not menu.get("accepting_orders", True):
+        raise HTTPException(status_code=409, detail=menu.get("temporary_closure_reason") or "This restaurant is not currently accepting orders.")
+
     menu_items = {
         item["id"]: item
         for item in menu["items"]

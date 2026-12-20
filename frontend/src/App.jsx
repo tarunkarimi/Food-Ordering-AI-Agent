@@ -26,6 +26,7 @@ import {
   DeliveryOperationsPage,
   RestaurantOperationsPage,
 } from "./pages/OperationsPages";
+import { RestaurantManagementPage } from "./pages/RestaurantManagementPages";
 
 const MENU_API = import.meta.env.VITE_MENU_API_URL || "/menu-api";
 // Local development routes backend calls through the Vite proxy so the
@@ -254,6 +255,7 @@ function resolveRoute(path) {
   if (normalized === "/ops/restaurant") return { page: "restaurant-operations" };
   if (normalized === "/ops/delivery") return { page: "delivery-operations" };
   if (normalized === "/ops/admin") return { page: "campaign-admin" };
+  if (normalized === "/partner") return { page: "restaurant-management" };
   if (normalized === "/restaurants") return { page: "restaurants" };
   if (normalized === "/favorites") return { page: "favorites" };
   const restaurantMatch = normalized.match(/^\/restaurants\/([^/]+)$/);
@@ -1726,6 +1728,9 @@ function App({ authenticatedUser, onSignOut }) {
       break;
     case "campaign-admin":
       pageContent = <CampaignAdminPage />;
+      break;
+    case "restaurant-management":
+      pageContent = <RestaurantManagementPage />;
       break;
     default:
       pageContent = <section className="not-found-page"><h1>We couldn’t find that page.</h1><p>Choose a destination to keep exploring FoodAI.</p><button type="button" className="primary-action" onClick={() => navigate("/")}>Go home <ArrowRight size={15} /></button></section>;

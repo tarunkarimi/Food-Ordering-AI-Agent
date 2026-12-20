@@ -18,6 +18,7 @@ from src.api.routes.reorder import router as reorder_router
 from src.api.routes.persistent_ordering_intelligence import (
     router as persistent_ordering_intelligence_router,
 )
+from src.api.routes.restaurant_partner import router as restaurant_partner_router
 
 api_router = APIRouter()
 
@@ -85,6 +86,12 @@ api_router.include_router(
     operations_router,
     prefix="/api/operations",
     tags=["operations"],
+)
+
+api_router.include_router(
+    restaurant_partner_router,
+    prefix="/api/partner",
+    tags=["restaurant-partner"],
 )
 
 api_router.include_router(

@@ -38,8 +38,11 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
   const userLabel = user?.email || user?.phone || "My account";
   const roles = Array.isArray(user?.roles) ? user.roles : [];
   const operationsLinks = [
-    roles.some((entry) => entry.role === "restaurant_partner")
+    roles.some((entry) => ["restaurant_partner", "restaurant_owner", "restaurant_manager", "restaurant_menu_editor", "restaurant_analyst"].includes(entry.role))
       ? { to: "/ops/restaurant", label: "Restaurant ops", icon: BriefcaseBusiness }
+      : null,
+    roles.some((entry) => ["restaurant_partner", "restaurant_owner", "restaurant_manager", "restaurant_menu_editor", "restaurant_analyst"].includes(entry.role))
+      ? { to: "/partner", label: "Manage restaurant", icon: Store }
       : null,
     roles.some((entry) => entry.role === "delivery_partner")
       ? { to: "/ops/delivery", label: "Delivery", icon: Bike }

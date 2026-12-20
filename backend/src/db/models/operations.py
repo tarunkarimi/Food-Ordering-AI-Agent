@@ -26,12 +26,12 @@ class UserRoleAssignment(Base):
     __tablename__ = "user_role_assignments"
     __table_args__ = (
         CheckConstraint(
-            "role IN ('restaurant_partner', 'delivery_partner', 'administrator')",
+            "role IN ('restaurant_partner', 'restaurant_owner', 'restaurant_manager', 'restaurant_menu_editor', 'restaurant_analyst', 'delivery_partner', 'administrator')",
             name="ck_user_role_assignments_role",
         ),
         CheckConstraint(
-            "(role = 'restaurant_partner' AND restaurant_subdomain IS NOT NULL) OR "
-            "(role <> 'restaurant_partner' AND restaurant_subdomain IS NULL)",
+            "(role IN ('restaurant_partner','restaurant_owner','restaurant_manager','restaurant_menu_editor','restaurant_analyst') AND restaurant_subdomain IS NOT NULL) OR "
+            "(role IN ('delivery_partner','administrator') AND restaurant_subdomain IS NULL)",
             name="ck_user_role_assignments_restaurant_scope",
         ),
         Index(

@@ -336,6 +336,28 @@ class PostgresOrderRepository:
                         raise IdempotencyConflict
                     return serialize_order(previous), True
 
+                # Inventory is optional. When enabled, consume all requested
+                # quantities under row locks in this same transaction so two
+                # concurrent checkouts cannot oversell the item.
+                quantities: dict[str, int] = {}
+                for item in order["items"]:
+                    quantities[item["item_id"]] = quantities.get(item["item_id"], 0) + int(item["quantity"])
+                for item_id, quantity in quantities.items():
+                    inventory = session.execute(text("""
+                        SELECT id, stock_quantity FROM menu_backend.inventory_items
+                        WHERE restaurant_subdomain=:s AND item_id=:i AND track_inventory=true
+                        FOR UPDATE
+                    """), {"s": order["subdomain"], "i": item_id}).mappings().first()
+                    if inventory is None:
+                        continue
+                    remaining = int(inventory["stock_quantity"]) - quantity
+                    if remaining < 0:
+                        raise ValueError("Insufficient inventory for one or more menu items.")
+                    session.execute(text("UPDATE menu_backend.inventory_items SET stock_quantity=:q, updated_at=now() WHERE id=:id"), {"q": remaining, "id": inventory["id"]})
+                    session.execute(text("INSERT INTO menu_backend.inventory_adjustments (inventory_item_id,delta,resulting_quantity,reason,actor_user_id) VALUES (:id,:d,:q,:r,:u)"), {"id": inventory["id"], "d": -quantity, "q": remaining, "r": "Customer order", "u": order["user_id"]})
+                    if remaining == 0:
+                        session.execute(text("UPDATE menu_backend.menu_items SET is_available=false WHERE id=:i AND restaurant_subdomain=:s"), {"i": item_id, "s": order["subdomain"]})
+
                 record = MenuOrder(
                     id=f"ORD-{uuid4().hex.upper()}",
                     user_id=order["user_id"],
@@ -409,6 +431,8 @@ class PostgresOrderRepository:
                 raise
             except SQLAlchemyError as exc:
                 raise OrderStorageUnavailable from exc
+        except ValueError as exc:
+            raise OrderStorageUnavailable from exc
         except SQLAlchemyError as exc:
             raise OrderStorageUnavailable from exc
 

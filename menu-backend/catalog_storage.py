@@ -22,7 +22,8 @@ class PostgresCatalogRepository:
             "r.address, r.locality, c.name AS city, c.state, c.country, r.postal_code, "
             "r.latitude, r.longitude, r.source_url, r.coordinate_source_url, r.listing_type, "
             "r.average_rating, r.delivery_estimate_minutes, r.minimum_order_value, "
-            "r.delivery_available, r.is_active, "
+            "r.delivery_available, r.is_active, r.operational_status, r.verification_status, "
+            "r.accepting_orders, r.temporary_closure_reason, "
             "COALESCE(rc.catalog_json, '{\"items\":[]} '::jsonb) AS catalog_json "
             "FROM menu_backend.restaurants r "
             "LEFT JOIN menu_backend.cities c ON c.id = r.city_id "
@@ -46,7 +47,8 @@ class PostgresCatalogRepository:
             "r.address, r.locality, c.name AS city, c.state, c.country, r.postal_code, "
             "r.latitude, r.longitude, r.source_url, r.coordinate_source_url, r.listing_type, "
             "r.average_rating, r.delivery_estimate_minutes, r.minimum_order_value, "
-            "r.delivery_available, r.is_active, "
+            "r.delivery_available, r.is_active, r.operational_status, r.verification_status, "
+            "r.accepting_orders, r.temporary_closure_reason, "
             "COALESCE(rc.catalog_json, '{\"items\":[]} '::jsonb) AS catalog_json "
             "FROM menu_backend.restaurants r "
             "LEFT JOIN menu_backend.cities c ON c.id = r.city_id "
@@ -84,6 +86,10 @@ class PostgresCatalogRepository:
             "minimum_order_value": float(row["minimum_order_value"]) if row.get("minimum_order_value") is not None else None,
             "delivery_available": row.get("delivery_available"),
             "is_active": row.get("is_active", True),
+            "operational_status": row.get("operational_status", "active"),
+            "verification_status": row.get("verification_status", "approved"),
+            "accepting_orders": row.get("accepting_orders", True),
+            "temporary_closure_reason": row.get("temporary_closure_reason"),
         }
 
 

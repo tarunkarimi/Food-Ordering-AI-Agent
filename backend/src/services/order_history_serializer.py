@@ -33,6 +33,7 @@ def serialize_order_history(order: OrderHistory) -> dict[str, Any]:
             order.final_total if order.final_total is not None else order.subtotal
         ),
         "coupon_code": order.coupon_code,
+        "substitution_preference": order.substitution_preference,
         "total_items": order.total_items,
         "items": items,
         "delivery_address": delivery_address,

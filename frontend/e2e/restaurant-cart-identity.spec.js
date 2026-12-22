@@ -151,6 +151,14 @@ test("cart and checkout keep the selected restaurant through refresh and restaur
       await route.fulfill({ json: { order_id: "alpha-order-001", status: "confirmed", subtotal: 9, items: [] } });
       return;
     }
+    if (path === "/api/operations/orders/alpha-order-001/substitutions" && method === "GET") {
+      await route.fulfill({ json: { items: [] } });
+      return;
+    }
+    if (path === "/api/operations/orders/alpha-order-001/delivery-tracking" && method === "GET") {
+      await route.fulfill({ json: { order_id: "alpha-order-001", status: "confirmed", delivery_partner: null, location: null, history: [] } });
+      return;
+    }
     if (path.startsWith("/api/") || path.startsWith("/menu-api/")) {
       unexpected.push(`${method} ${path}`);
       await route.fulfill({ status: 501, json: { detail: "Unexpected API request in isolated test." } });

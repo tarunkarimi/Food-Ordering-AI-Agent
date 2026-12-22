@@ -218,6 +218,11 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
       await route.fulfill({ json: { orders: state.orders, limit: 50, offset: 0 } });
       return;
     }
+    if (path === "/api/operations/orders/SYNTHETIC-ROUTE-ORDER-001/delivery-tracking" && method === "GET") {
+      const order = state.orders.find((entry) => entry.order_id === "SYNTHETIC-ROUTE-ORDER-001");
+      await route.fulfill({ json: { order_id: "SYNTHETIC-ROUTE-ORDER-001", status: order?.status || "confirmed", delivery_partner: null, location: null, history: [] } });
+      return;
+    }
     if (path.startsWith("/api/orders/") && method === "GET") {
       const order = state.orders.find((entry) => entry.order_id === decodeURIComponent(path.split("/").at(-1)));
       await route.fulfill(order ? { json: order } : { status: 404, json: { detail: "Order not found." } });
@@ -232,6 +237,10 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
       }
       order.status = "cancelled";
       await route.fulfill({ json: { success: true, order_id: id, status: "cancelled" } });
+      return;
+    }
+    if (/^\/api\/operations\/orders\/[^/]+\/substitutions$/.test(path) && method === "GET") {
+      await route.fulfill({ json: { items: [] } });
       return;
     }
     if (path === "/api/preferences" && method === "GET") {

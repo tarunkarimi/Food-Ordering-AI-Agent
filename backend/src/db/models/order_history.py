@@ -84,6 +84,10 @@ class OrderHistory(Base):
 
     coupon_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+    substitution_preference: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="ask_customer", server_default="ask_customer"
+    )
+
     total_items: Mapped[int] = mapped_column(
         nullable=False,
     )

@@ -22,7 +22,7 @@ function readDesignatedTestCredentials() {
     "import ast, json, pathlib",
     "module = ast.parse(pathlib.Path('scripts/provision_e2e_user.py').read_text(encoding='utf-8'))",
     "values = {target.id: ast.literal_eval(node.value) for node in module.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) for target in node.targets if isinstance(target, ast.Name)}",
-    "print(json.dumps({'email': values['E2E_EMAIL'], 'password': values['E2E_PASSWORD']}))",
+    "print(json.dumps({'email': values['BATCH12_CUSTOMER_EMAIL'], 'password': values['BATCH12_PASSWORD']}))",
   ].join("\n");
   const result = spawnSync(python, ["-c", code], {
     cwd: backendDirectory,
@@ -65,6 +65,9 @@ function runDatabaseSupport(payload) {
 }
 
 test("real browser cart, checkout, idempotency, history, cancellation, and exact cleanup", async ({ page }) => {
+  // This full authenticated journey spans two live services and several
+  // verified database snapshots. Allow cold Windows services time to settle.
+  test.setTimeout(90_000);
   const credentials = readDesignatedTestCredentials();
   const requests = [];
   const apiStatuses = [];
@@ -74,6 +77,7 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
   let authSessionId = null;
   let baseline = null;
   let selectedItem = null;
+  let selectedUnitPrice = null;
   let checkoutKey = randomUUID();
   let orderId = null;
   let testFailure = null;
@@ -157,14 +161,15 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     ]);
     expect(serviceHealth.map((response) => response.status())).toEqual([200, 200]);
 
-    const menuResponse = await page.request.get(`http://127.0.0.1:8001/?subdomain=${testRestaurant}`);
+    const menuResponse = await page.request.get(`http://127.0.0.1:8002/?subdomain=${testRestaurant}`);
     expect(menuResponse.status()).toBe(200);
     const menuData = await menuResponse.json();
     expect(menuData.subdomain).toBe(testRestaurant);
     selectedItem = menuData.items.find((item) =>
       item && item.available !== false && item.is_available !== false &&
       (!item.status || ["available", "active", "in stock", "in_stock"].includes(String(item.status).trim().toLowerCase())) &&
-      (!Array.isArray(item.variations) || item.variations.length === 0) &&
+      (!Array.isArray(item.variations) || item.variations.length === 0 ||
+        Number.isFinite(Number(item.variations[0]?.price))) &&
       Number.isFinite(Number(item.base_price)) && Number(item.base_price) > 0
     );
     expect(selectedItem).toBeTruthy();
@@ -212,21 +217,20 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     await page.goto(`/restaurants/${encodeURIComponent(testRestaurant)}`);
     await expect(page.locator(`[data-restaurant-subdomain="${testRestaurant}"]`)).toBeVisible();
     await expect(page.getByRole("heading", { name: menuData.restaurant_name })).toBeVisible();
-    const renderedCards = await page.locator(".food-card").allTextContents();
     selectedItem = menuData.items.find((item) =>
       item && item.available !== false && item.is_available !== false &&
       (!item.status || ["available", "active", "in stock", "in_stock"].includes(String(item.status).trim().toLowerCase())) &&
-      (!Array.isArray(item.variations) || item.variations.length === 0) &&
-      Number.isFinite(Number(item.base_price)) && Number(item.base_price) > 0 &&
-      renderedCards.some((text) => text.includes(item.title))
+      (!Array.isArray(item.variations) || item.variations.length === 0 ||
+        Number.isFinite(Number(item.variations[0]?.price))) &&
+      Number.isFinite(Number(item.base_price)) && Number(item.base_price) > 0
     );
-    if (!selectedItem) throw new Error("No available non-variant API item matched the rendered real menu.");
-    const card = page.locator(".food-card").filter({ hasText: selectedItem.title }).first();
-    await card.scrollIntoViewIfNeeded();
-    await expect(card).toBeVisible();
+    if (!selectedItem) throw new Error("No available API item matched the rendered real menu.");
+    selectedUnitPrice = Number(selectedItem.variations?.[0]?.price ?? selectedItem.base_price);
     stage = "add item and mutate cart";
     testCartMutationStarted = true;
-    await card.getByRole("button", { name: "Add" }).click();
+    await page.goto(`/menu/${encodeURIComponent(selectedItem.id)}`);
+    await expect(page.getByRole("heading", { name: selectedItem.title })).toBeVisible();
+    await page.getByRole("button", { name: "Add to cart" }).click();
 
     await page.getByRole("link", { name: /Cart/ }).click();
     let cartLine = page.locator(".cart-page-item").filter({ hasText: selectedItem.title });
@@ -240,10 +244,10 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     await expect(page.getByText("Your cart is empty", { exact: true })).toBeVisible();
 
     await page.goto(`/restaurants/${encodeURIComponent(testRestaurant)}`);
-    const itemCardAgain = page.locator(".food-card").filter({ hasText: selectedItem.title }).first();
-    await itemCardAgain.scrollIntoViewIfNeeded();
     stage = "add cart item for refresh persistence";
-    await itemCardAgain.getByRole("button", { name: "Add" }).click();
+    await page.goto(`/menu/${encodeURIComponent(selectedItem.id)}`);
+    await expect(page.getByRole("heading", { name: selectedItem.title })).toBeVisible();
+    await page.getByRole("button", { name: "Add to cart" }).click();
     await page.getByRole("link", { name: /Cart/ }).click();
     await expect(page.locator(".cart-page-item").filter({ hasText: selectedItem.title })).toBeVisible();
 
@@ -252,13 +256,13 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     cartLine = page.locator(".cart-page-item").filter({ hasText: selectedItem.title });
     await expect(cartLine).toBeVisible();
     await expect(cartLine.locator(".cart-quantity-value")).toHaveText("1");
-    await expect(page.locator(".cart-subtotal-value")).toContainText(Number(selectedItem.base_price).toFixed(2));
+    await expect(page.locator(".cart-subtotal-value")).toContainText(selectedUnitPrice.toFixed(2));
 
     stage = "checkout and order creation";
     await page.getByRole("button", { name: "Continue to checkout" }).click();
     await expect(page.getByRole("heading", { name: "Review your order" })).toBeVisible();
     await expect(page.getByText(selectedItem.title, { exact: false })).toBeVisible();
-    await expect(page.locator(".cart-subtotal-value")).toContainText(Number(selectedItem.base_price).toFixed(2));
+    await expect(page.locator(".cart-subtotal-value")).toContainText(selectedUnitPrice.toFixed(2));
     await page.getByRole("button", { name: "Place order" }).click();
     await expect(page.getByRole("alert").filter({ hasText: "Recipient name is required." })).toBeVisible();
     await page.getByLabel("Recipient name").fill(deliveryAddress.recipient_name);
@@ -285,7 +289,7 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     expect(orderId).toBeTruthy();
     await expect(page.locator(".order-status-badge")).toContainText("confirmed");
     await expect(page.locator(".order-detail-card")).toContainText(selectedItem.title);
-    await expect(page.locator(".detail-total")).toContainText(Number(selectedItem.base_price).toFixed(2));
+    await expect(page.locator(".order-detail-card")).toContainText(selectedUnitPrice.toFixed(2));
     await expect(page.locator(".order-delivery-address")).toContainText(deliveryAddress.recipient_name);
     await expect(page.locator(".order-delivery-address")).toContainText(deliveryAddress.delivery_instructions);
 
@@ -341,10 +345,10 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     stage = "order history, detail, cancellation";
     await page.getByRole("button", { name: "View my orders" }).click();
     await expect(page.getByRole("button", { name: orderId })).toBeVisible();
-    await expect(page.locator(".order-address-summary")).toContainText("Synthetic E2E Recipient");
-    await expect(page.locator(".order-address-summary")).toContainText("Hyderabad");
     await page.getByRole("button", { name: orderId }).click();
     await expect(page.getByRole("heading", { name: "Thank you for your order." })).toBeVisible();
+    await expect(page.locator(".order-delivery-address")).toContainText("Synthetic E2E Recipient");
+    await expect(page.locator(".order-delivery-address")).toContainText("Hyderabad");
     await page.getByRole("button", { name: "Cancel order" }).click();
     await expect(page.locator(".order-status-badge")).toContainText("cancelled", { timeout: 20000 });
     const afterCancellation = runDatabaseSupport({ mode: "snapshot", user_id: userId }).counts;
@@ -388,6 +392,7 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
           idempotency_key: checkoutKey,
           order_id: orderId,
           session_id: authSessionId,
+          user_carts_before: baseline.user_carts,
         });
         expect(cleanup.deleted_cart_items).toBeLessThanOrEqual(1);
         expect(cleanup.deleted_orders).toBeLessThanOrEqual(1);

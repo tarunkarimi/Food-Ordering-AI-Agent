@@ -28,6 +28,7 @@ def create_order_history(
     loyalty_points_redeemed: int = 0,
     final_total: Decimal | float | None = None,
     coupon_code: str | None = None,
+    substitution_preference: str = "ask_customer",
 ) -> OrderHistory:
     existing = db.scalar(
         select(OrderHistory).where(
@@ -56,6 +57,7 @@ def create_order_history(
             else Decimal(str(subtotal)) - Decimal(str(discount_amount))
         ),
         coupon_code=coupon_code,
+        substitution_preference=substitution_preference,
         total_items=total_items,
         items_json=json.dumps(items),
         delivery_address_json=(

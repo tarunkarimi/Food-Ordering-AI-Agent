@@ -110,7 +110,11 @@ def update_inventory(db: Session, *, subdomain: str, item_id: str, actor_user_id
         raise ValueError("Stock cannot become negative.")
     db.execute(text("UPDATE menu_backend.inventory_items SET stock_quantity=:q, track_inventory=true, updated_at=now() WHERE id=:id"), {"q": quantity, "id": row["id"]})
     db.execute(text("INSERT INTO menu_backend.inventory_adjustments (inventory_item_id,delta,resulting_quantity,reason,actor_user_id) VALUES (:id,:d,:q,:r,:u)"), {"id": row["id"], "d": delta, "q": quantity, "r": reason, "u": actor_user_id})
-    db.execute(text("UPDATE menu_backend.menu_items SET is_available=:available WHERE id=:i AND restaurant_subdomain=:s AND :q=0"), {"available": quantity > 0, "i": item_id, "s": subdomain, "q": quantity})
+    # A positive stock adjustment reopens a product that was automatically
+    # marked unavailable when its tracked stock reached zero. Negative
+    # adjustments leave an operator's availability choice intact unless they
+    # exhaust the stock entirely.
+    db.execute(text("UPDATE menu_backend.menu_items SET is_available=:available WHERE id=:i AND restaurant_subdomain=:s AND (:q=0 OR :d>0)"), {"available": quantity > 0, "i": item_id, "s": subdomain, "q": quantity, "d": delta})
     return {"item_id": item_id, "stock_quantity": quantity, "track_inventory": True}
 
 

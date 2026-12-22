@@ -141,7 +141,7 @@ class DeliveryAssignment(Base):
     __tablename__ = "delivery_assignments"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('assigned', 'accepted', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled')",
+            "status IN ('assigned', 'accepted', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled', 'failed')",
             name="ck_delivery_assignments_status",
         ),
         ForeignKeyConstraint(

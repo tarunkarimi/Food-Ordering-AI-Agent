@@ -48,7 +48,10 @@ TRANSITIONS: dict[str, dict[str, set[str]]] = {
         "assigned_to_delivery": {"delivery_accepted"},
         "delivery_accepted": {"picked_up"},
         "picked_up": {"out_for_delivery"},
-        "out_for_delivery": {"delivered"},
+        "out_for_delivery": {"delivered", "failed_delivery"},
+    },
+    "administrator": {
+        "failed_delivery": {"assigned_to_delivery"},
     },
 }
 
@@ -58,6 +61,7 @@ DELIVERY_ASSIGNMENT_STATUS = {
     "picked_up": "picked_up",
     "out_for_delivery": "out_for_delivery",
     "delivered": "delivered",
+    "failed_delivery": "failed",
 }
 
 
@@ -353,6 +357,9 @@ def transition_order(
                 "A trusted delivery-partner role is required.",
                 403,
             )
+    elif actor_role == "administrator":
+        if not has_role(db, user_id=actor_user_id, role="administrator"):
+            raise OperationsError("forbidden", "An administrator role is required.", 403)
     elif actor_role == "customer" and actor_user_id != owner_id:
         raise OperationsError("forbidden", "The order belongs to another customer.", 403)
 
@@ -387,37 +394,55 @@ def transition_order(
             .where(DeliveryAssignment.order_id == order.order_id)
             .with_for_update()
         )
-        if target_status == "assigned_to_delivery":
-            if assignment is not None:
+        if target_status == "assigned_to_delivery" and actor_role != "administrator":
+            if assignment is not None and not (
+                assignment.delivery_partner_user_id is None
+                and assignment.status == "assigned"
+            ):
                 raise OperationsError(
                     "delivery_already_assigned",
                     "Another delivery partner has already claimed this order.",
                     409,
                 )
-            assignment = DeliveryAssignment(
-                user_id=owner_id,
-                order_id=order.order_id,
-                delivery_partner_user_id=actor_user_id,
-                status="assigned",
-            )
-            db.add(assignment)
+            if assignment is None:
+                assignment = DeliveryAssignment(
+                    user_id=owner_id,
+                    order_id=order.order_id,
+                    delivery_partner_user_id=actor_user_id,
+                    status="assigned",
+                )
+                db.add(assignment)
+            else:
+                assignment.delivery_partner_user_id = actor_user_id
+                assignment.updated_at = datetime.now(timezone.utc)
             action = "claimed"
         else:
-            if assignment is None or assignment.delivery_partner_user_id != actor_user_id:
-                raise OperationsError(
-                    "forbidden",
-                    "This delivery is assigned to another partner.",
-                    403,
-                )
-            assignment.status = DELIVERY_ASSIGNMENT_STATUS[target_status]
-            assignment.updated_at = datetime.now(timezone.utc)
-            if target_status == "delivery_accepted":
-                assignment.accepted_at = datetime.now(timezone.utc)
-            elif target_status == "picked_up":
-                assignment.picked_up_at = datetime.now(timezone.utc)
-            elif target_status == "delivered":
-                assignment.delivered_at = datetime.now(timezone.utc)
-            action = target_status
+            if target_status == "assigned_to_delivery" and actor_role == "administrator":
+                if assignment is None:
+                    raise OperationsError("delivery_not_assigned", "There is no failed delivery assignment to recover.", 409)
+                assignment.status = "assigned"
+                assignment.delivery_partner_user_id = None
+                assignment.updated_at = datetime.now(timezone.utc)
+                action = "retry_requested"
+            else:
+                if assignment is None or (
+                    assignment.delivery_partner_user_id != actor_user_id
+                    and actor_role != "administrator"
+                ):
+                    raise OperationsError(
+                        "forbidden",
+                        "This delivery is assigned to another partner.",
+                        403,
+                    )
+                assignment.status = DELIVERY_ASSIGNMENT_STATUS[target_status]
+                assignment.updated_at = datetime.now(timezone.utc)
+                if target_status == "delivery_accepted":
+                    assignment.accepted_at = datetime.now(timezone.utc)
+                elif target_status == "picked_up":
+                    assignment.picked_up_at = datetime.now(timezone.utc)
+                elif target_status == "delivered":
+                    assignment.delivered_at = datetime.now(timezone.utc)
+                action = target_status
         db.add(
             DeliveryAssignmentEvent(
                 order_id=order.order_id,

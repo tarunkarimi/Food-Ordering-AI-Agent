@@ -1,13 +1,17 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [ValidateSet("Start", "Status", "Verify", "RunDbTests", "Stop")]
-    [string]$Action = "Status"
+    [ValidateSet("Start", "Status", "Verify", "RunDbTests", "RunBrowserTests", "Stop")]
+    [string]$Action = "Status",
+    [string]$PlaywrightGrep = "",
+    [string]$PlaywrightOutput = "test-results-batch12-complete",
+    [switch]$FullBackendSuite
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectName = "food-ordering-test-db"
 $ContainerName = "food-ordering-test-postgres"
 $DatabaseName = "food_ordering_ci"
+$MigrationDatabaseName = "food_ordering_migration_ci"
 $DatabaseUser = "food_ordering_test_user"
 $Port = 55432
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -21,6 +25,7 @@ $BackendDirectory = Join-Path $Root "backend"
 $BackendPython = Join-Path $BackendDirectory ".venv\Scripts\python.exe"
 $BackendAlembic = Join-Path $BackendDirectory ".venv\Scripts\alembic.exe"
 $CredentialHelper = Join-Path $BackendDirectory "scripts\verify_local_test_postgres.py"
+$MigrationDatabaseHelper = Join-Path $BackendDirectory "scripts\prepare_migration_test_database.py"
 
 function Assert-DockerReady {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
@@ -392,12 +397,13 @@ function Run-DatabaseTests {
     $password = Get-LocalPassword
     $escapedPassword = [Uri]::EscapeDataString($password)
     $url = "postgresql+psycopg://${DatabaseUser}:${escapedPassword}@127.0.0.1:${Port}/${DatabaseName}"
+    $migrationUrl = "postgresql+psycopg://${DatabaseUser}:${escapedPassword}@127.0.0.1:${Port}/${MigrationDatabaseName}"
     $environmentNames = @(
         "CI", "DATABASE_URL", "MIGRATION_DATABASE_URL", "TEST_DATABASE_URL",
         "TEST_DATABASE_NAME", "TEST_DATABASE_CONFIRMATION", "POSTGRES_TEST_PASSWORD",
         "MENU_DATABASE_URL", "MENU_MIGRATION_DATABASE_URL", "MENU_TEST_DATABASE_NAME",
         "MENU_TEST_DATABASE_CONFIRMATION", "MENU_SERVICE_API_KEY", "JWT_SECRET_KEY",
-        "GOOGLE_API_KEY"
+        "GOOGLE_API_KEY", "BATCH12_MIGRATION_DATABASE_URL", "BATCH12_FULL_BACKEND_SUITE"
     )
     $savedEnvironment = @{}
     foreach ($name in $environmentNames) {
@@ -421,6 +427,14 @@ function Run-DatabaseTests {
         $env:MENU_SERVICE_API_KEY = "local-only-synthetic-menu-service-key-43"
         $env:JWT_SECRET_KEY = "local-only-synthetic-jwt-signing-key-43"
         $env:GOOGLE_API_KEY = "local-only-disabled-test-key"
+        if ($FullBackendSuite) { $env:BATCH12_FULL_BACKEND_SUITE = "1" }
+        else { Remove-Item Env:BATCH12_FULL_BACKEND_SUITE -ErrorAction SilentlyContinue }
+
+        # Reversibility checks use a clean database in the verified disposable
+        # service. Keep persisted integration evidence in food_ordering_ci.
+        $env:BATCH12_MIGRATION_DATABASE_URL = $migrationUrl
+        & $BackendPython $MigrationDatabaseHelper
+        if ($LASTEXITCODE -ne 0) { throw "The isolated migration verification database could not be prepared." }
 
         Push-Location $BackendDirectory
         try {
@@ -433,19 +447,40 @@ function Run-DatabaseTests {
         try {
         & $BackendAlembic upgrade head
         if ($LASTEXITCODE -ne 0) { throw "Menu backend migration failed with exit code $LASTEXITCODE." }
-        & $BackendAlembic downgrade 0006_loyalty_pricing_adjustments
-        if ($LASTEXITCODE -ne 0) { throw "Menu lifecycle migration downgrade failed with exit code $LASTEXITCODE." }
-        & $BackendAlembic upgrade head
-        if ($LASTEXITCODE -ne 0) { throw "Menu lifecycle migration re-upgrade failed with exit code $LASTEXITCODE." }
         } finally { Pop-Location }
+
+        $env:MIGRATION_DATABASE_URL = $migrationUrl
+        $env:MENU_MIGRATION_DATABASE_URL = $migrationUrl
 
         Push-Location $BackendDirectory
         try {
-        & $BackendAlembic downgrade 0020_promo_discount_cap
-        if ($LASTEXITCODE -ne 0) { throw "Backend lifecycle migration downgrade failed with exit code $LASTEXITCODE." }
         & $BackendAlembic upgrade head
-        if ($LASTEXITCODE -ne 0) { throw "Backend lifecycle migration re-upgrade failed with exit code $LASTEXITCODE." }
+        if ($LASTEXITCODE -ne 0) { throw "Isolated backend migration upgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic downgrade 0025_substitution_preference
+        if ($LASTEXITCODE -ne 0) { throw "Backend Batch 12 migration downgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Backend Batch 12 migration re-upgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic downgrade 0024_delivery_ops
+        if ($LASTEXITCODE -ne 0) { throw "Backend substitution migration downgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Backend substitution migration re-upgrade failed with exit code $LASTEXITCODE." }
         } finally { Pop-Location }
+
+        Push-Location $MenuDirectory
+        try {
+        & $BackendAlembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Isolated menu migration upgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic downgrade 0011_sub_audit_expiry
+        if ($LASTEXITCODE -ne 0) { throw "Menu Batch 12 migration downgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Menu Batch 12 migration re-upgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic downgrade 0010_substitution_workflow
+        if ($LASTEXITCODE -ne 0) { throw "Menu substitution migration downgrade failed with exit code $LASTEXITCODE." }
+        & $BackendAlembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Menu substitution migration re-upgrade failed with exit code $LASTEXITCODE." }
+        } finally { Pop-Location }
+        $env:MIGRATION_DATABASE_URL = $url
+        $env:MENU_MIGRATION_DATABASE_URL = $url
 
     $DatabaseTestFiles = @(
         "tests/test_ai_memory_integration.py",
@@ -467,12 +502,18 @@ function Run-DatabaseTests {
         "tests/test_authenticated_checkout.py",
         "tests/test_ai_cart_persistence.py",
         "tests/test_order_lifecycle_integration.py",
+        "tests/test_delivery_operations_batch12.py",
+        "tests/test_grocery_substitution_contract_batch12.py",
         "tests/test_authenticated_order_cancellation.py",
         "tests/test_authenticated_persistence_regressions.py"
     )
         Push-Location $BackendDirectory
         try {
-        & $BackendPython -m pytest -p no:cacheprovider @DatabaseTestFiles -q --no-showlocals
+        if ($FullBackendSuite) {
+            & $BackendPython -m pytest -p no:cacheprovider -q --no-showlocals
+        } else {
+            & $BackendPython -m pytest -p no:cacheprovider @DatabaseTestFiles -q --no-showlocals
+        }
         if ($LASTEXITCODE -ne 0) { throw "Backend PostgreSQL integration tests failed with exit code $LASTEXITCODE." }
         } finally { Pop-Location }
 
@@ -497,12 +538,110 @@ function Run-DatabaseTests {
             else { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
         }
         $url = $null
+        $migrationUrl = $null
         $password = $null
         $escapedPassword = $null
         $savedEnvironment.Clear()
         if ($identityCheckFailed) {
             throw "The PostgreSQL container or data volume identity changed during RunDbTests; environment variables were restored."
         }
+    }
+}
+
+function Run-BrowserTests {
+    $snapshot = Assert-OwnedContainer
+    if (-not $snapshot.Running) { throw "The verified disposable PostgreSQL service is not running." }
+    Verify-TestDatabase
+
+    $password = Get-LocalPassword
+    $escapedPassword = [Uri]::EscapeDataString($password)
+    $url = "postgresql+psycopg://${DatabaseUser}:${escapedPassword}@127.0.0.1:${Port}/${DatabaseName}"
+    $names = @("DATABASE_URL", "MIGRATION_DATABASE_URL", "TEST_DATABASE_URL", "TEST_DATABASE_NAME", "TEST_DATABASE_CONFIRMATION", "POSTGRES_TEST_PASSWORD", "MENU_DATABASE_URL", "MENU_MIGRATION_DATABASE_URL", "MENU_TEST_DATABASE_NAME", "MENU_TEST_DATABASE_CONFIRMATION", "MENU_SERVICE_API_KEY", "MENU_BACKEND_URL", "JWT_SECRET_KEY", "GOOGLE_API_KEY", "PORT", "FOODAI_TEST_PROVIDER")
+    $saved = @{}
+    foreach ($name in $names) { $saved[$name] = @{ Exists = Test-Path "Env:$name"; Value = [Environment]::GetEnvironmentVariable($name, "Process") } }
+    $backendProcess = $null
+    $menuProcess = $null
+    $logDirectory = Join-Path ([IO.Path]::GetTempPath()) "food-ordering-batch12-browser-services"
+    New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+    $backendOut = Join-Path $logDirectory "backend.out.log"
+    $backendErr = Join-Path $logDirectory "backend.err.log"
+    $menuOut = Join-Path $logDirectory "menu.out.log"
+    $menuErr = Join-Path $logDirectory "menu.err.log"
+    try {
+        $env:DATABASE_URL = $url
+        $env:MIGRATION_DATABASE_URL = $url
+        $env:TEST_DATABASE_URL = $url
+        $env:TEST_DATABASE_NAME = $DatabaseName
+        $env:TEST_DATABASE_CONFIRMATION = "I_ACKNOWLEDGE_TEST_DATABASE:$DatabaseName"
+        $env:POSTGRES_TEST_PASSWORD = $password
+        $env:MENU_DATABASE_URL = $url
+        $env:MENU_BACKEND_URL = "http://127.0.0.1:8002"
+        $env:MENU_TEST_DATABASE_NAME = $DatabaseName
+        $env:MENU_TEST_DATABASE_CONFIRMATION = "I_ACKNOWLEDGE_TEST_DATABASE:$DatabaseName"
+        $env:MENU_SERVICE_API_KEY = "local-only-synthetic-menu-service-key-43"
+        $env:JWT_SECRET_KEY = "local-only-synthetic-jwt-signing-key-43"
+        $env:GOOGLE_API_KEY = "local-only-disabled-test-key"
+        $env:FOODAI_TEST_PROVIDER = "deterministic"
+        $env:PORT = "8001"
+
+        Push-Location $BackendDirectory
+        try {
+            & $BackendAlembic upgrade head
+            if ($LASTEXITCODE -ne 0) { throw "Backend schema is not migrated for browser tests." }
+            $env:DATABASE_URL = 'postgresql+psycopg://ci-config.invalid:5432/runtime_unused'
+            $null = & $BackendPython scripts/provision_e2e_user.py
+            if ($LASTEXITCODE -ne 0) { throw "Disposable browser identities could not be provisioned." }
+            $env:DATABASE_URL = $url
+            $backendProcess = Start-Process -FilePath $BackendPython -ArgumentList @("-m", "uvicorn", "src.main:app", "--host", "127.0.0.1", "--port", "8001") -WorkingDirectory $BackendDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput $backendOut -RedirectStandardError $backendErr
+        } finally { Pop-Location }
+
+        $menuDirectory = Join-Path $Root "menu-backend"
+        Push-Location $menuDirectory
+        try {
+            $env:MENU_MIGRATION_DATABASE_URL = $url
+            & $BackendAlembic upgrade head
+            if ($LASTEXITCODE -ne 0) { throw "Menu schema is not migrated for browser tests." }
+            $env:PORT = "8002"
+            $menuProcess = Start-Process -FilePath $BackendPython -ArgumentList @("main.py") -WorkingDirectory $menuDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput $menuOut -RedirectStandardError $menuErr
+        } finally { Pop-Location }
+
+        foreach ($endpoint in @("http://127.0.0.1:8001/health", "http://127.0.0.1:8002/health")) {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 90; $attempt++) {
+                $request = [System.Net.WebRequest]::Create($endpoint)
+                $request.Timeout = 2000
+                try {
+                    $response = $request.GetResponse()
+                    $ready = $true
+                    $response.Close()
+                    break
+                } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $ready) { throw "A local service did not become healthy at $endpoint." }
+        }
+
+        Push-Location (Join-Path $Root "frontend")
+        try {
+            $playwrightArguments = @("exec", "--", "playwright", "test", "--reporter=line", "--output=$PlaywrightOutput")
+            if ($PlaywrightGrep) { $playwrightArguments += @("--grep", $PlaywrightGrep) }
+            & npm.cmd @playwrightArguments
+            if ($LASTEXITCODE -ne 0) { throw "The full frontend Playwright suite failed with exit code $LASTEXITCODE." }
+        } finally { Pop-Location }
+    } finally {
+        foreach ($process in @($menuProcess, $backendProcess)) {
+            if ($null -ne $process) {
+                $current = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
+                if ($null -ne $current) { Stop-Process -Id $process.Id -ErrorAction SilentlyContinue }
+            }
+        }
+        foreach ($name in $names) {
+            if ($saved[$name].Exists) { [Environment]::SetEnvironmentVariable($name, $saved[$name].Value, "Process") }
+            else { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+        }
+        $password = $null
+        $url = $null
+        $escapedPassword = $null
+        $saved.Clear()
     }
 }
 
@@ -516,6 +655,7 @@ switch ($Action) {
     }
     "Verify" { Verify-TestDatabase }
     "RunDbTests" { Run-DatabaseTests }
+    "RunBrowserTests" { Run-BrowserTests }
     "Stop" {
         Stop-TestDatabase
     }

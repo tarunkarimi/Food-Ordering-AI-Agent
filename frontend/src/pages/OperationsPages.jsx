@@ -24,6 +24,45 @@ async function fetchRestaurantOperations(subdomain) {
   return { orderData, statsData };
 }
 
+function StoreSubstitutionPanel({ order, subdomain }) {
+  const [items, setItems] = useState([]);
+  const [catalog, setCatalog] = useState([]);
+  const [selection, setSelection] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState("");
+  const [error, setError] = useState("");
+  const load = useCallback(async () => {
+    try {
+      const [substitutionData, catalogData] = await Promise.all([
+        requestJson(`/api/operations/restaurant/orders/${encodeURIComponent(order.order_id)}/substitutions?subdomain=${encodeURIComponent(subdomain)}`),
+        requestJson(`/menu-api/?subdomain=${encodeURIComponent(subdomain)}`),
+      ]);
+      setItems(substitutionData.items || []);
+      setCatalog((catalogData.items || []).filter((item) => item.is_available !== false));
+    } catch (loadError) { setError(loadError.message || "Substitution data is unavailable."); }
+    finally { setLoading(false); }
+  }, [order.order_id, subdomain]);
+  useEffect(() => {
+    const timer = setTimeout(() => { void load(); }, 0);
+    return () => clearTimeout(timer);
+  }, [load]);
+  async function propose(item) {
+    const substitute = selection[item.order_item_id];
+    if (!substitute) return;
+    setPending(String(item.order_item_id)); setError("");
+    try {
+      await requestJson(`/api/operations/restaurant/orders/${encodeURIComponent(order.order_id)}/substitutions/${item.order_item_id}/propose?subdomain=${encodeURIComponent(subdomain)}`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ substitute_item_id: substitute, quantity: Number(item.quantity || 1) }) });
+      await load();
+    } catch (actionError) { setError(actionError.message || "The substitution proposal could not be saved."); }
+    finally { setPending(""); }
+  }
+  if (loading) return <p role="status">Loading substitution options...</p>;
+  if (error) return <div><p className="page-error" role="alert">{error}</p><button className="text-action" type="button" onClick={() => { setLoading(true); void load(); }}>Try again</button></div>;
+  const actionable = items.filter((item) => item.substitution_status === "none" || item.substitution_status === "unavailable");
+  if (!actionable.length) return <p className="ops-substitution-status">No items require a substitution decision.</p>;
+  return <div className="ops-substitution-panel"><p className="eyebrow">SUBSTITUTIONS</p>{actionable.map((item) => <div className="ops-substitution-row" key={item.order_item_id}><span>{item.title} · {item.quantity || 1} × ₹{Number(item.base_price || item.unit_price || 0).toFixed(2)}</span><select aria-label={`Replacement for ${item.title}`} value={selection[item.order_item_id] || ""} onChange={(event) => setSelection((current) => ({ ...current, [item.order_item_id]: event.target.value }))}><option value="">Choose replacement</option>{catalog.filter((candidate) => String(candidate.id) !== String(item.original_item_id)).map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.title} · ₹{Number(candidate.price || candidate.base_price || 0).toFixed(2)}</option>)}</select><button className="primary-action" type="button" disabled={!selection[item.order_item_id] || pending === String(item.order_item_id)} onClick={() => propose(item)}>{pending === String(item.order_item_id) ? "Saving..." : "Propose"}</button></div>)}</div>;
+}
+
 async function fetchDeliveryOperations() {
   const [orderData, statsData, profileData] = await Promise.all([
     requestJson("/api/operations/delivery/orders"),
@@ -154,7 +193,7 @@ export function RestaurantOperationsPage({ user }) {
       {scopes.length > 1 && <label className="ops-scope-picker">Restaurant<select value={subdomain} onChange={(event) => { setLoading(true); setError(""); setSubdomain(event.target.value); }}>{scopes.map((scope) => <option key={scope} value={scope}>{scope}</option>)}</select></label>}
       <ErrorNotice error={error} />
       {stats && <div className="ops-metrics"><article><strong>{stats.total_orders}</strong><span>Total orders</span></article>{Object.entries(stats.by_status || {}).map(([key, value]) => <article key={key}><strong>{value}</strong><span>{key.replaceAll("_", " ")}</span></article>)}</div>}
-      {!subdomain ? <p className="ops-empty">No restaurant is assigned to this account.</p> : loading ? <p role="status">Loading restaurant orders…</p> : orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><p>{order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)} · {order.created_at ? new Date(order.created_at).toLocaleString() : "Time unavailable"}</p>{order.delivery_address && <p>Deliver to {order.delivery_address.recipient_name}, {order.delivery_address.city}</p>}<div className="ops-order-actions">{pending === order.order_id ? <span role="status">Updating…</span> : statusActions(order, transition)}</div></article>)}</div> : !error && <p className="ops-empty">No orders are currently assigned to this restaurant.</p>}
+      {!subdomain ? <p className="ops-empty">No restaurant is assigned to this account.</p> : loading ? <p role="status">Loading restaurant orders…</p> : orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><p>{order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)} · {order.created_at ? new Date(order.created_at).toLocaleString() : "Time unavailable"}</p>{order.delivery_address && <p>Deliver to {order.delivery_address.recipient_name}, {order.delivery_address.city}</p>}<div className="ops-order-actions">{pending === order.order_id ? <span role="status">Updating…</span> : statusActions(order, transition)}</div>{order.substitution_preference !== "reject" && <StoreSubstitutionPanel order={order} subdomain={subdomain} />}</article>)}</div> : !error && <p className="ops-empty">No orders are currently assigned to this restaurant.</p>}
     </section>
   );
 }
@@ -216,6 +255,8 @@ export function DeliveryOperationsPage() {
       ? "claim"
       : action === "accept"
         ? "accept"
+        : action === "failed_delivery"
+          ? "fail"
         : "transition";
     try {
       await requestJson(
@@ -223,7 +264,7 @@ export function DeliveryOperationsPage() {
         {
           method: "POST",
           headers: { "Idempotency-Key": idempotencyKey() },
-          ...(claimOrAccept ? {} : { body: JSON.stringify({ status: action }) }),
+          ...(claimOrAccept ? {} : { body: JSON.stringify(action === "failed_delivery" ? { reason: "other", note: "Reported from delivery dashboard" } : { status: action }) }),
         },
       );
       await load();
@@ -239,7 +280,7 @@ export function DeliveryOperationsPage() {
     if (order.status === "assigned_to_delivery") return <button className="primary-action" type="button" onClick={() => transition(order, "accept")}>Accept delivery</button>;
     if (order.status === "delivery_accepted") return <button className="primary-action" type="button" onClick={() => transition(order, "picked_up")}>Mark picked up</button>;
     if (order.status === "picked_up") return <button className="primary-action" type="button" onClick={() => transition(order, "out_for_delivery")}>Start delivery</button>;
-    if (order.status === "out_for_delivery") return otpOrder === order.order_id ? <><input aria-label="Delivery OTP" inputMode="numeric" maxLength={6} value={otp} onChange={(event) => setOtp(event.target.value)} placeholder="6-digit OTP" /><button className="primary-action" type="button" onClick={() => completeWithOtp(order.order_id)}>Verify delivery</button></> : <button className="primary-action" type="button" onClick={() => requestOtp(order.order_id)}>Request customer OTP</button>;
+    if (order.status === "out_for_delivery") return <><button className="text-action" type="button" onClick={() => transition(order, "failed_delivery")}>Report failed delivery</button>{otpOrder === order.order_id ? <><input aria-label="Delivery OTP" inputMode="numeric" maxLength={6} value={otp} onChange={(event) => setOtp(event.target.value)} placeholder="6-digit OTP" /><button className="primary-action" type="button" onClick={() => completeWithOtp(order.order_id)}>Verify delivery</button></> : <button className="primary-action" type="button" onClick={() => requestOtp(order.order_id)}>Request customer OTP</button>}</>;
     return null;
   }
 
@@ -419,6 +460,7 @@ export function CampaignAdminPage() {
   return (
     <section className="ops-page campaign-admin-page">
       <OperationsHeading kicker="ADMINISTRATION" title="Campaign management" description="Configure coupon terms, schedule campaigns, and review the mutation audit trail." onRefresh={refresh} loading={loading} />
+      <p><a className="secondary-action" href="/ops/admin/delivery-zones">Manage delivery zones</a></p>
       <div className="ops-metrics"><article><strong>{stats.orders}</strong><span>Orders</span></article><article><strong>₹{Number(stats.order_value || 0).toFixed(2)}</strong><span>Recorded order value</span></article><article><strong>{stats.campaigns}</strong><span>Campaigns</span></article><article><strong>{stats.redemptions}</strong><span>Redemptions</span></article></div>
       <ErrorNotice error={error} />
       <section className="ops-section"><h2>Platform orders</h2>{orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card ops-order-title" key={order.order_id}><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong><p>{order.created_at ? new Date(order.created_at).toLocaleString() : "Time unavailable"} · {order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)}</p></div><OrderStatus status={order.status} /></article>)}</div> : !loading && <p className="ops-empty">No platform orders are available.</p>}</section>
@@ -445,4 +487,87 @@ export function CampaignAdminPage() {
       <section className="ops-section"><h2>Recent campaign audit</h2>{audit.length ? <ul className="campaign-audit-list">{audit.map((entry) => <li key={entry.id}><span>{entry.action} campaign {entry.promotion_id ?? "removed"}</span><small>{new Date(entry.created_at).toLocaleString()}</small></li>)}</ul> : <p className="ops-empty">No campaign changes recorded.</p>}</section>
     </section>
   );
+}
+
+const EMPTY_ZONE = { name: "", postal_codes: "", is_active: true };
+
+export function DeliveryZoneAdminPage() {
+  const [zones, setZones] = useState([]);
+  const [partners, setPartners] = useState([]);
+  const [failedOrders, setFailedOrders] = useState([]);
+  const [form, setForm] = useState(EMPTY_ZONE);
+  const [editingId, setEditingId] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const [zoneData, partnerData, orderData] = await Promise.all([
+        requestJson("/api/operations/admin/delivery/zones"),
+        requestJson("/api/operations/admin/delivery/partners"),
+        requestJson("/api/operations/admin/orders?limit=100"),
+      ]);
+      setZones(zoneData.zones || []);
+      setPartners(partnerData.partners || []);
+      setFailedOrders((orderData.orders || []).filter((order) => order.status === "failed_delivery"));
+      setError("");
+    } catch (loadError) { setError(loadError.message || "Delivery zones are unavailable."); }
+    finally { setLoading(false); }
+  }, []);
+
+  async function recoverFailedOrder(orderId) {
+    setError(""); setNotice("");
+    try {
+      const result = await requestJson(`/api/operations/admin/delivery/orders/${encodeURIComponent(orderId)}/reassign`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey() },
+        body: JSON.stringify({ reason: "administrator_recovery" }),
+      });
+      if (!result.reassigned) throw new Error("No eligible replacement delivery partner is online.");
+      setNotice(`Replacement delivery partner assigned for ${orderId}.`);
+      await load();
+    } catch (recoveryError) { setError(recoveryError.message || "The failed delivery could not be recovered."); }
+  }
+
+  useEffect(() => {
+    queueMicrotask(() => { void load(); });
+  }, [load]);
+
+  async function save(event) {
+    event.preventDefault(); setSaving(true); setError(""); setNotice("");
+    const payload = { name: form.name.trim(), postal_codes: form.postal_codes.split(/[\s,;]+/).map((item) => item.trim()).filter(Boolean), is_active: form.is_active };
+    try {
+      await requestJson(editingId ? `/api/operations/admin/delivery/zones/${editingId}` : "/api/operations/admin/delivery/zones", { method: editingId ? "PATCH" : "POST", body: JSON.stringify(payload) });
+      setEditingId(null); setForm(EMPTY_ZONE); setNotice(editingId ? "Delivery zone updated." : "Delivery zone created."); await load();
+    } catch (saveError) { setError(saveError.message || "Delivery zone could not be saved."); }
+    finally { setSaving(false); }
+  }
+
+  async function toggle(zone) {
+    setError(""); setNotice("");
+    try { await requestJson(`/api/operations/admin/delivery/zones/${zone.id}`, { method: "PATCH", body: JSON.stringify({ ...zone, is_active: !zone.is_active }) }); setNotice(`Zone ${zone.is_active ? "deactivated" : "activated"}.`); await load(); }
+    catch (actionError) { setError(actionError.message || "Zone status could not be changed."); }
+  }
+
+  async function assign(partner, zoneId, shouldAssign) {
+    setError(""); setNotice("");
+    try {
+      await requestJson(`/api/operations/admin/delivery/partners/${partner.user_id}/zones/${zoneId}`, { method: shouldAssign ? "POST" : "DELETE" });
+      setNotice(`Zone ${shouldAssign ? "assigned to" : "removed from"} partner ${partner.user_id}.`); await load();
+    } catch (actionError) { setError(actionError.message || "Partner zone assignment could not be changed."); }
+  }
+
+  return <section className="ops-page">
+    <OperationsHeading kicker="ADMINISTRATION" title="Delivery zones" description="Manage postal code serviceability and the zones each delivery partner can serve." onRefresh={() => { setLoading(true); void load(); }} loading={loading} />
+    <ErrorNotice error={error} />{notice && <p role="status" className="ops-success">{notice}</p>}
+    <section className="ops-section"><h2>Failed deliveries</h2>{failedOrders.length ? <div className="ops-order-list">{failedOrders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><strong>{order.order_id}</strong><OrderStatus status={order.status} /></div><p>{order.restaurant_name} · {order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)}</p><button className="primary-action" type="button" onClick={() => void recoverFailedOrder(order.order_id)}>Recover delivery</button></article>)}</div> : <p className="ops-empty">No failed deliveries need recovery.</p>}</section>
+    <form className="campaign-form" onSubmit={save}><h2>{editingId ? "Edit delivery zone" : "Create delivery zone"}</h2><div className="campaign-form-grid">
+      <label>Zone name<input required maxLength={120} value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} /></label>
+      <label>Postal codes (comma or space separated)<textarea required value={form.postal_codes} onChange={(event) => setForm((current) => ({ ...current, postal_codes: event.target.value }))} /></label>
+      <label className="campaign-checkbox"><input type="checkbox" checked={form.is_active} onChange={(event) => setForm((current) => ({ ...current, is_active: event.target.checked }))} />Active and serviceable</label>
+    </div><div className="ops-order-actions"><button className="primary-action" disabled={saving} type="submit">{saving ? "Saving…" : editingId ? "Save zone" : "Create zone"}</button>{editingId && <button className="secondary-action" type="button" onClick={() => { setEditingId(null); setForm(EMPTY_ZONE); }}>Cancel edit</button>}</div></form>
+    <section className="ops-section"><h2>Zones and partner assignments</h2>{loading ? <p role="status">Loading delivery zones…</p> : zones.length ? <div className="ops-order-list">{zones.map((zone) => <article className="ops-order-card" key={zone.id}><div className="ops-order-title"><div><strong>{zone.name}</strong><p>Postal codes: {(zone.postal_codes || []).join(", ") || "None"}</p></div><span className={`campaign-state${zone.is_active ? " is-active" : ""}`}>{zone.is_active ? "Active" : "Inactive"}</span></div><div className="ops-order-actions"><button className="secondary-action" type="button" onClick={() => { setEditingId(zone.id); setForm({ name: zone.name, postal_codes: (zone.postal_codes || []).join(", "), is_active: zone.is_active }); }}>Edit</button><button className="secondary-action" type="button" onClick={() => void toggle(zone)}>{zone.is_active ? "Deactivate" : "Activate"}</button></div><h3>Partner coverage</h3>{partners.length ? partners.map((partner) => { const checked = (partner.zone_ids || []).includes(zone.id); return <label key={partner.user_id} className="campaign-checkbox"><input type="checkbox" checked={checked} disabled={!zone.is_active} onChange={(event) => void assign(partner, zone.id, event.target.checked)} />Partner {partner.user_id} · {partner.status} · {partner.is_online ? "online" : "offline"}</label>; }) : <p className="ops-empty">No delivery partners are registered.</p>}</article>)}</div> : !error && <p className="ops-empty">No delivery zones exist yet.</p>}</section>
+  </section>;
 }

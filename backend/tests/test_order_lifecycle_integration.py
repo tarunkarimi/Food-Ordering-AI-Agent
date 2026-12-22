@@ -5,6 +5,7 @@ uses a real HTTP connection to a temporary instance of the menu backend.
 """
 
 import importlib.util
+import json
 import os
 import socket
 import sys
@@ -16,6 +17,7 @@ from unittest.mock import patch
 import pytest
 import uvicorn
 from sqlalchemy.engine import make_url
+from sqlalchemy import text
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
@@ -96,6 +98,141 @@ def menu_backend(monkeypatch):
     ):
         pytest.fail("The menu integration database must match the designated CI test database.")
     menu = _load_menu_backend()
+    # The in-process menu module reads its service key from the process
+    # environment at import time, while backend settings load it from
+    # backend/.env. Keep the credential private but align the two services for
+    # this disposable integration server.
+    menu.MENU_SERVICE_API_KEY = config.MENU_SERVICE_API_KEY
+
+    # The lifecycle test intentionally uses a disposable database. Unlike the
+    # unit-test menu mocks, that database has no application fixture catalog by
+    # default, so seed only the minimal tenant consumed by this test. This is
+    # test-harness data, not a production fallback or a protected database.
+    from tests.test_authenticated_cart import MENU_ITEMS
+    fixture_items = [
+        *MENU_ITEMS,
+        {
+            "id": "item-003",
+            "title": "Masala Dosa",
+            "base_price": 100.0,
+            "variations": [],
+        },
+    ]
+
+    with menu.get_catalog_repository().engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                INSERT INTO menu_backend.restaurants
+                    (subdomain, name, listing_type, is_active, delivery_available,
+                     accepting_orders, operational_status, verification_status)
+                VALUES
+                    ('test', 'Test Restaurant', 'local_fixture', true, true,
+                     true, 'active', 'approved')
+                ON CONFLICT (subdomain) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    is_active = true,
+                    delivery_available = true,
+                    accepting_orders = true,
+                    operational_status = 'active',
+                    verification_status = 'approved'
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO menu_backend.restaurant_catalogs
+                    (subdomain, restaurant_name, catalog_json)
+                VALUES (:subdomain, :restaurant_name, CAST(:catalog_json AS jsonb))
+                ON CONFLICT (subdomain) DO UPDATE SET
+                    restaurant_name = EXCLUDED.restaurant_name,
+                    catalog_json = EXCLUDED.catalog_json,
+                    updated_at = now()
+                """
+            ),
+            {
+                "subdomain": "test",
+                "restaurant_name": "Test Restaurant",
+                "catalog_json": json.dumps({"items": fixture_items}),
+            },
+        )
+        category_id = connection.execute(
+            text(
+                """
+                INSERT INTO menu_backend.restaurant_categories
+                    (restaurant_subdomain, name)
+                VALUES ('test', 'Fixture')
+                ON CONFLICT (restaurant_subdomain, name)
+                DO UPDATE SET name = EXCLUDED.name
+                RETURNING id
+                """
+            )
+        ).scalar_one()
+        connection.execute(
+            text(
+                """
+                INSERT INTO menu_backend.menu_items
+                    (id, restaurant_subdomain, category_id, title, price,
+                     is_available, is_vegetarian, attributes)
+                VALUES
+                    ('item-001', 'test', :category_id, 'Chicken Biryani',
+                     220, true, false, '{}'::jsonb)
+                ON CONFLICT (id) DO UPDATE SET
+                    restaurant_subdomain = EXCLUDED.restaurant_subdomain,
+                    category_id = EXCLUDED.category_id,
+                    title = EXCLUDED.title,
+                    price = EXCLUDED.price,
+                    is_available = true
+                """
+            ),
+            {"category_id": category_id},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO menu_backend.menu_items
+                    (id, restaurant_subdomain, category_id, title, price,
+                     is_available, is_vegetarian, attributes)
+                VALUES
+                    ('item-003', 'test', :category_id, 'Masala Dosa',
+                     100, true, true, '{}'::jsonb)
+                ON CONFLICT (id) DO UPDATE SET
+                    restaurant_subdomain = EXCLUDED.restaurant_subdomain,
+                    category_id = EXCLUDED.category_id,
+                    title = EXCLUDED.title,
+                    price = EXCLUDED.price,
+                    is_available = true
+                """
+            ),
+            {"category_id": category_id},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO menu_backend.inventory_items
+                    (restaurant_subdomain, item_id, track_inventory,
+                     stock_quantity, low_stock_threshold)
+                VALUES ('test', 'item-001', true, 100, 1)
+                ON CONFLICT (restaurant_subdomain, item_id) DO UPDATE SET
+                    track_inventory = true,
+                    stock_quantity = GREATEST(menu_backend.inventory_items.stock_quantity, 100)
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO menu_backend.inventory_items
+                    (restaurant_subdomain, item_id, track_inventory,
+                     stock_quantity, low_stock_threshold)
+                VALUES ('test', 'item-003', true, 100, 1)
+                ON CONFLICT (restaurant_subdomain, item_id) DO UPDATE SET
+                    track_inventory = true,
+                    stock_quantity = GREATEST(menu_backend.inventory_items.stock_quantity, 100)
+                """
+            )
+        )
 
     port = _available_port()
 
@@ -122,6 +259,11 @@ def menu_backend(monkeypatch):
         name="menu-backend-integration-server",
     )
     base_url = f"http://127.0.0.1:{port}"
+    # Patch the concrete tool module as well as the shared settings object.
+    # This makes the harness explicit even if import order creates a second
+    # settings reference during the in-process menu-module load.
+    from src.agents.tools import cart as cart_tools
+    monkeypatch.setattr(cart_tools.config, "MENU_BACKEND_URL", base_url)
     thread.start()
 
     try:

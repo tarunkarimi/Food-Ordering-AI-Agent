@@ -104,7 +104,7 @@ class MenuOrder(OrderBase):
         CheckConstraint(
             "status IN ('confirmed', 'preparing', 'ready_for_pickup', "
             "'assigned_to_delivery', 'delivery_accepted', 'picked_up', "
-            "'out_for_delivery', 'delivered', 'rejected', 'cancelled')",
+            "'out_for_delivery', 'delivered', 'failed_delivery', 'rejected', 'cancelled')",
             name="ck_menu_order_status",
         ),
         CheckConstraint("subtotal >= 0", name="ck_menu_order_subtotal_nonnegative"),
@@ -189,6 +189,7 @@ class MenuOrderItem(OrderBase):
     substitute_unit_price: Mapped[float | None] = mapped_column(Numeric(12, 2))
     substitution_note: Mapped[str | None] = mapped_column(String(500))
     substitution_resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    substitution_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     order: Mapped[MenuOrder] = relationship(back_populates="items")
 
 
@@ -522,8 +523,10 @@ class PostgresOrderRepository:
                 "assigned_to_delivery": {"delivery_accepted"},
                 "delivery_accepted": {"picked_up"},
                 "picked_up": {"out_for_delivery"},
-                "out_for_delivery": {"delivered"},
+                "out_for_delivery": {"delivered", "failed_delivery"},
+                "failed_delivery": {"assigned_to_delivery"},
             },
+            "administrator": {"failed_delivery": {"assigned_to_delivery"}},
         }
         try:
             with self.sessions() as session, session.begin():
@@ -567,6 +570,8 @@ class PostgresOrderRepository:
                     raise IdempotencyConflict
                 if actor_role == "customer" and actor_user_id != order.user_id:
                     raise IdempotencyConflict
+                if actor_role == "administrator" and target_status != "assigned_to_delivery":
+                    raise IdempotencyConflict
                 if actor_role == "restaurant_partner" and subdomain != order.subdomain:
                     raise IdempotencyConflict
                 if actor_role == "delivery_partner":
@@ -576,6 +581,8 @@ class PostgresOrderRepository:
                         order.delivery_partner_user_id = actor_user_id
                     elif order.delivery_partner_user_id != actor_user_id:
                         raise IdempotencyConflict
+                elif actor_role == "administrator" and target_status == "assigned_to_delivery":
+                    order.delivery_partner_user_id = None
                 order.status = target_status
                 order.updated_at = datetime.now(timezone.utc)
                 if target_status in {"cancelled", "rejected"}:

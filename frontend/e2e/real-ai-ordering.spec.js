@@ -106,11 +106,11 @@ test("real AI chat collects a private address, reviews and persists one PostgreS
 
   try {
     const [backendHealth, menuHealth] = await Promise.all([
-      page.request.get("http://127.0.0.1:8002/health"),
       page.request.get("http://127.0.0.1:8001/health"),
+      page.request.get("http://127.0.0.1:8002/health"),
     ]);
     expect([backendHealth.status(), menuHealth.status()]).toEqual([200, 200]);
-    const menuResponse = await page.request.get("http://127.0.0.1:8001/?subdomain=test");
+    const menuResponse = await page.request.get("http://127.0.0.1:8002/?subdomain=test");
     expect(menuResponse.status()).toBe(200);
     const menu = await menuResponse.json();
     const chosen = menu.items.find((item) =>
@@ -121,7 +121,7 @@ test("real AI chat collects a private address, reviews and persists one PostgreS
     expect(Boolean(chosen)).toBe(true);
     itemId = String(chosen.id);
 
-    const accountSnapshot = helper({ mode: "snapshot", designated_test_account: true });
+    const accountSnapshot = helper({ mode: "snapshot", designated_test_account: true, designated_test_account_email: "E2E_EMAIL" });
     userId = accountSnapshot.user_id;
     baseline = accountSnapshot.counts;
     expect(Number.isInteger(userId)).toBe(true);
@@ -253,14 +253,15 @@ test("real AI chat collects a private address, reviews and persists one PostgreS
     expect(pageErrors).toEqual([]);
     expect(apiResults.some((entry) => entry === "PATCH /api/chats/delivery-address 200")).toBe(true);
     expect(apiResults.filter((entry) => entry.startsWith("POST /api/chats/orders ")).length).toBeGreaterThanOrEqual(3);
-  } catch {
+  } catch (error) {
     const verification = verificationResult
       ? ` verification=${JSON.stringify({
           delivery_address_matches: verificationResult.delivery_address_matches,
           counts: verificationResult.counts,
         })}`
       : "";
-    throw new Error(`Real AI ordering browser workflow failed at ${stage}; chat event categories: ${chatEventKinds.join(",") || "none"}; API events: ${apiResults.join(",") || "none"}.${verification}`);
+    const failure = error instanceof Error ? `${error.name}: ${error.message}` : "unknown assertion failure";
+    throw new Error(`Real AI ordering browser workflow failed at ${stage} (${failure}); chat event categories: ${chatEventKinds.join(",") || "none"}; API events: ${apiResults.join(",") || "none"}.${verification}`);
   } finally {
     if (authSessionId) {
       try {

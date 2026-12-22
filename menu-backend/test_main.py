@@ -969,6 +969,63 @@ def test_idempotency_scope_isolated_by_user_and_order_ownership():
         params={"subdomain": "test", "user_id": "synthetic-user-002"},
     ).status_code == 404
 
+
+@pytest.mark.parametrize("key", [None, "", "   ", "x" * 129])
+def test_substitution_decision_rejects_missing_or_invalid_idempotency_key(key):
+    headers = {"Idempotency-Key": "" if key is None else key}
+    response = client.post(
+        "/orders/nonexistent/substitutions/1/decision",
+        params={"subdomain": "test"},
+        json={"user_id": "synthetic-user-001", "approved": True},
+        headers=headers,
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("payload", [
+    '{"order_id":"ORD-1","item_id":1,"status":"approved"}',
+    '{',
+    '{"version":1,"request":{},"result":{}}',
+    '{"version":2,"request":{"user_id":"u","approved":true,"note":null},"result":{"order_id":"ORD-1","item_id":1,"status":"approved"}}',
+    '{"version":1,"request":{"user_id":"u","approved":true,"note":null},"result":{"order_id":"ORD-1","item_id":1,"status":"approved"}}',
+    '{"version":1,"request":{"user_id":"u","approved":true,"note":null},"result":{"order_id":"ORD-1","item_id":1,"status":"rejected","unexpected":true}}',
+])
+def test_substitution_replay_rejects_legacy_or_malformed_records(payload):
+    request = {"user_id": "u", "approved": True, "note": None}
+    with pytest.raises(menu_main.HTTPException) as exc:
+        menu_main._substitution_decision_replay(payload, "u", request)
+    assert exc.value.status_code == 409
+
+
+def test_substitution_replay_accepts_matching_versioned_record_and_conflicts_on_payload_change():
+    request = {"user_id": "u", "approved": True, "note": None}
+    result = {
+        "order_id": "ORD-1", "item_id": 1, "status": "approved",
+        "price_delta": 2.0, "subtotal": 12.0, "final_total": 12.0,
+        "original_item_id": "a", "original_title": "A", "original_quantity": 1,
+        "substitute_item_id": "b", "substitute_title": "B",
+        "substitute_quantity": 1, "substitute_unit_price": 12.0,
+    }
+    record = json.dumps({"version": 1, "request": request, "result": result})
+    assert menu_main._substitution_decision_replay(
+        record, "u", request, expected_order_id="ORD-1", expected_item_id=1
+    ) == result
+    with pytest.raises(menu_main.HTTPException) as exc:
+        menu_main._substitution_decision_replay(record, "u", {**request, "approved": False})
+    assert exc.value.status_code == 409
+    with pytest.raises(menu_main.HTTPException) as exc:
+        menu_main._substitution_decision_replay(
+            record, "u", request, expected_order_id="ORD-2", expected_item_id=1
+        )
+    assert exc.value.status_code == 409
+
+
+def test_substitution_replay_accepts_a_complete_rejected_record():
+    request = {"user_id": "u", "approved": False, "note": "Unavailable"}
+    result = {"order_id": "ORD-1", "item_id": 1, "status": "rejected"}
+    record = json.dumps({"version": 1, "request": request, "result": result})
+    assert menu_main._substitution_decision_replay(record, "u", request) == result
+
 def test_successful_cancellation_and_lookup_remains_available():
     created_response = client.post(
         "/orders",

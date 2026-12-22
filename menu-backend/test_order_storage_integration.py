@@ -5,6 +5,7 @@ it against a local or application database.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import ipaddress
 import os
@@ -13,14 +14,15 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.engine import make_url
 
 from catalog_storage import PostgresCatalogRepository, get_catalog_repository
-from main import app
+from main import app, get_order_repository
 from order_storage import (
     IdempotencyConflict,
     MenuOrder,
+    MenuOrderItem,
     MenuOrderLifecycleEvent,
     OrderStorageUnavailable,
     PostgresOrderRepository,
@@ -341,3 +343,148 @@ def test_concurrent_delivery_claim_is_locked_and_idempotent(order_context):
             )
         ).all()
     assert len(events) == 1
+
+
+def _proposed_substitution(repository, user_id: str, *, expires_at=None):
+    order, _ = repository.create_order(payload(user_id, quantity=2))
+    with repository.sessions() as session, session.begin():
+        item = session.scalar(select(MenuOrderItem).where(MenuOrderItem.order_id == order["order_id"]))
+        item.substitution_status = "proposed"
+        item.substitute_item_id = "synthetic-substitute"
+        item.substitute_title = "Synthetic Substitute"
+        item.substitute_quantity = 2
+        item.substitute_unit_price = 15
+        item.substitution_note = "Synthetic proposal"
+        item.substitution_expires_at = expires_at or datetime.now(timezone.utc) + timedelta(minutes=30)
+        item_id = item.id
+    return order, item_id
+
+
+def _substitution_client(repository):
+    previous_override = app.dependency_overrides.get(get_order_repository)
+    app.dependency_overrides[get_order_repository] = lambda: repository
+    return TestClient(app), previous_override
+
+
+def _restore_repository_override(previous_override):
+    if previous_override is None:
+        app.dependency_overrides.pop(get_order_repository, None)
+    else:
+        app.dependency_overrides[get_order_repository] = previous_override
+
+
+def _decision(client, order_id, item_id, user_id, key, *, approved=True, note="Approved"):
+    return client.post(
+        f"/orders/{order_id}/substitutions/{item_id}/decision",
+        params={"subdomain": "test"},
+        headers={"X-Menu-Service-Key": os.environ["MENU_SERVICE_API_KEY"], "Idempotency-Key": key},
+        json={"user_id": user_id, "approved": approved, "note": note},
+    )
+
+
+def test_expired_substitution_is_committed_audited_and_retry_is_deterministic(order_context):
+    repository, user_id = order_context
+    order, item_id = _proposed_substitution(
+        repository, user_id, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)
+    )
+    with repository.sessions() as session:
+        adjustments_before = session.execute(text("SELECT count(*) FROM menu_backend.inventory_adjustments")).scalar_one()
+    client, previous_override = _substitution_client(repository)
+    try:
+        first = _decision(client, order["order_id"], item_id, user_id, "expiry-request-1")
+        retry = _decision(client, order["order_id"], item_id, user_id, "expiry-request-1")
+        alternate_key = _decision(client, order["order_id"], item_id, user_id, "expiry-request-2")
+        assert [first.status_code, retry.status_code, alternate_key.status_code] == [409, 409, 409]
+        assert first.json() == retry.json() == alternate_key.json()
+        with repository.sessions() as session:
+            item = session.get(MenuOrderItem, item_id)
+            stored_order = session.get(MenuOrder, order["order_id"])
+            events = session.execute(text("SELECT action,idempotency_key,payload_json FROM menu_backend.substitution_events WHERE order_id=:o AND order_item_id=:i ORDER BY id"), {"o": order["order_id"], "i": item_id}).mappings().all()
+            adjustments = session.execute(text("SELECT count(*) FROM menu_backend.inventory_adjustments")).scalar_one()
+        assert item.substitution_status == "unavailable"
+        assert item.substitution_resolved_at is not None
+        assert float(stored_order.subtotal) == float(order["subtotal"])
+        assert float(stored_order.final_total) == float(order["final_total"])
+        assert [(event["action"], event["idempotency_key"]) for event in events] == [("expiry", f"expiry:{item_id}")]
+        assert json.loads(events[0]["payload_json"]) == {"order_id": order["order_id"], "item_id": item_id, "status": "expired"}
+        assert adjustments == adjustments_before
+    finally:
+        _restore_repository_override(previous_override)
+
+
+def test_concurrent_identical_substitution_decisions_replay_once(order_context):
+    repository, user_id = order_context
+    order, item_id = _proposed_substitution(repository, user_id)
+    with repository.sessions() as session:
+        adjustments_before = session.execute(text("SELECT count(*) FROM menu_backend.inventory_adjustments")).scalar_one()
+    client, previous_override = _substitution_client(repository)
+    try:
+        def decide():
+            return _decision(client, order["order_id"], item_id, user_id, "same-decision-key")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _: decide(), range(2)))
+        assert [response.status_code for response in responses] == [200, 200]
+        assert responses[0].json() == responses[1].json()
+        with repository.sessions() as session:
+            item = session.get(MenuOrderItem, item_id)
+            stored_order = session.get(MenuOrder, order["order_id"])
+            events = session.execute(text("SELECT payload_json FROM menu_backend.substitution_events WHERE order_id=:o AND order_item_id=:i AND action='decision'"), {"o": order["order_id"], "i": item_id}).scalars().all()
+            adjustments = session.execute(text("SELECT count(*) FROM menu_backend.inventory_adjustments")).scalar_one()
+        assert item.substitution_status == "approved"
+        assert float(stored_order.subtotal) == float(order["subtotal"]) + 5
+        assert float(stored_order.final_total) == float(order["final_total"]) + 5
+        assert len(events) == 1
+        assert json.loads(events[0])["request"] == {"user_id": user_id, "approved": True, "note": "Approved"}
+        assert adjustments == adjustments_before
+    finally:
+        _restore_repository_override(previous_override)
+
+
+def test_concurrent_conflicting_substitution_decisions_have_one_winner(order_context):
+    repository, user_id = order_context
+    order, item_id = _proposed_substitution(repository, user_id)
+    client, previous_override = _substitution_client(repository)
+    try:
+        def decide(approved, key):
+            return _decision(client, order["order_id"], item_id, user_id, key, approved=approved)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(decide, True, "conflict-approve-key"),
+                pool.submit(decide, False, "conflict-reject-key"),
+            ]
+            responses = [future.result() for future in futures]
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        with repository.sessions() as session:
+            item = session.get(MenuOrderItem, item_id)
+            stored_order = session.get(MenuOrder, order["order_id"])
+            events = session.execute(text("SELECT payload_json FROM menu_backend.substitution_events WHERE order_id=:o AND order_item_id=:i AND action='decision'"), {"o": order["order_id"], "i": item_id}).scalars().all()
+        assert len(events) == 1
+        winner = json.loads(events[0])["request"]["approved"]
+        assert item.substitution_status == ("approved" if winner else "rejected")
+        assert float(stored_order.subtotal) == float(order["subtotal"]) + (5 if winner else 0)
+    finally:
+        _restore_repository_override(previous_override)
+
+
+def test_substitution_key_payload_mismatch_and_new_key_cannot_change_decision(order_context):
+    repository, user_id = order_context
+    order, item_id = _proposed_substitution(repository, user_id)
+    client, previous_override = _substitution_client(repository)
+    try:
+        approved = _decision(client, order["order_id"], item_id, user_id, "decision-payload-key")
+        mismatched_replay = _decision(client, order["order_id"], item_id, user_id, "decision-payload-key", note="Changed")
+        changed_decision = _decision(client, order["order_id"], item_id, user_id, "another-decision-key", approved=False)
+        assert approved.status_code == 200
+        assert mismatched_replay.status_code == 409
+        assert changed_decision.status_code == 409
+        with repository.sessions() as session:
+            item = session.get(MenuOrderItem, item_id)
+            stored_order = session.get(MenuOrder, order["order_id"])
+            events = session.execute(text("SELECT count(*) FROM menu_backend.substitution_events WHERE order_id=:o AND order_item_id=:i AND action='decision'"), {"o": order["order_id"], "i": item_id}).scalar_one()
+        assert item.substitution_status == "approved"
+        assert float(stored_order.subtotal) == float(order["subtotal"]) + 5
+        assert events == 1
+    finally:
+        _restore_repository_override(previous_override)

@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -196,3 +197,104 @@ def test_campaign_endpoints_require_trusted_role_and_audit_changes(api_context):
     dashboard = client.get("/api/operations/admin/campaigns")
     assert dashboard.status_code == 200
     assert len(dashboard.json()["audit"]) == 3
+
+
+def test_substitution_customer_scope_price_reconciliation_and_partner_tenant_authorization(
+    api_context, monkeypatch
+):
+    db, client = api_context
+    customer = _user(db, "substitution-customer")
+    other_customer = _user(db, "substitution-other-customer")
+    partner = _user(db, "substitution-partner")
+    other_partner = _user(db, "substitution-other-partner")
+    db.add_all(
+        [
+            UserRoleAssignment(user_id=partner.id, role="restaurant_partner", restaurant_subdomain="shop-a"),
+            UserRoleAssignment(user_id=other_partner.id, role="restaurant_partner", restaurant_subdomain="shop-b"),
+        ]
+    )
+    order = create_order_history(
+        db,
+        user_id=customer.id,
+        order_id=f"SUB-{uuid4().hex}",
+        restaurant_name="Shop A",
+        subdomain="shop-a",
+        status="confirmed",
+        subtotal=Decimal("20.00"),
+        total_items=1,
+        items=[{"item_id": "original", "title": "Original", "quantity": 2, "base_price": 10}],
+        final_total=Decimal("20.00"),
+    )
+    db.commit()
+    upstream_calls = []
+    approved_result = {
+        "order_id": order.order_id,
+        "item_id": 17,
+        "status": "approved",
+        "price_delta": 5,
+        "subtotal": 25,
+        "final_total": 25,
+        "original_item_id": "original",
+        "original_title": "Original",
+        "original_quantity": 2,
+        "substitute_item_id": "replacement",
+        "substitute_title": "Replacement",
+        "substitute_quantity": 2,
+        "substitute_unit_price": 12.5,
+    }
+
+    def fake_upstream(method, path, **kwargs):
+        upstream_calls.append((method, path, kwargs))
+        if method == "GET":
+            return {"order_id": order.order_id, "items": []}
+        if path.endswith("/propose"):
+            return {"order_id": order.order_id, "item_id": 17, "status": "proposed"}
+        return approved_result
+
+    monkeypatch.setattr("src.api.routes.operations._substitution_upstream", fake_upstream)
+
+    _sign_in(client, other_customer)
+    assert client.get(f"/api/operations/orders/{order.order_id}/substitutions").status_code == 404
+
+    _sign_in(client, customer)
+    assert client.post(
+        f"/api/operations/orders/{order.order_id}/substitutions/17/decision",
+        json={"approved": True},
+    ).status_code == 422
+    first = client.post(
+        f"/api/operations/orders/{order.order_id}/substitutions/17/decision",
+        headers={"Idempotency-Key": "customer-decision-001"},
+        json={"approved": True, "note": "Approved"},
+    )
+    replay = client.post(
+        f"/api/operations/orders/{order.order_id}/substitutions/17/decision",
+        headers={"Idempotency-Key": "customer-decision-001"},
+        json={"approved": True, "note": "Approved"},
+    )
+    assert first.status_code == replay.status_code == 200
+    db.refresh(order)
+    assert order.subtotal == Decimal("25.00")
+    assert order.final_total == Decimal("25.00")
+    saved_items = json.loads(order.items_json)
+    assert saved_items[0]["item_id"] == "replacement"
+    assert saved_items[0]["substitution_status"] == "approved"
+
+    _sign_in(client, other_partner)
+    assert client.get(
+        f"/api/operations/restaurant/orders/{order.order_id}/substitutions",
+        params={"subdomain": "shop-a"},
+    ).status_code == 403
+
+    _sign_in(client, partner)
+    proposal = client.post(
+        f"/api/operations/restaurant/orders/{order.order_id}/substitutions/17/propose",
+        params={"subdomain": "shop-a"},
+        headers={"Idempotency-Key": "store-proposal-001"},
+        json={"substitute_item_id": "replacement", "quantity": 2},
+    )
+    assert proposal.status_code == 200
+    method, path, kwargs = upstream_calls[-1]
+    assert method == "POST" and path.endswith("/propose")
+    assert kwargs["payload"]["actor_role"] == "restaurant_partner"
+    assert kwargs["payload"]["actor_user_id"] == str(partner.id)
+    assert kwargs["idempotency_key"] == "store-proposal-001"

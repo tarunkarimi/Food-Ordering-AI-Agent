@@ -23,6 +23,7 @@ import {
 } from "./pages/CustomerPages";
 import {
   CampaignAdminPage,
+  DeliveryZoneAdminPage,
   DeliveryOperationsPage,
   RestaurantOperationsPage,
 } from "./pages/OperationsPages";
@@ -255,6 +256,7 @@ function resolveRoute(path) {
   if (normalized === "/ops/restaurant") return { page: "restaurant-operations" };
   if (normalized === "/ops/delivery") return { page: "delivery-operations" };
   if (normalized === "/ops/admin") return { page: "campaign-admin" };
+  if (normalized === "/ops/admin/delivery-zones") return { page: "delivery-zone-admin" };
   if (normalized === "/partner") return { page: "restaurant-management" };
   if (normalized === "/restaurants") return { page: "restaurants" };
   if (normalized === "/favorites") return { page: "favorites" };
@@ -444,6 +446,9 @@ function App({ authenticatedUser, onSignOut }) {
 
   const [order, setOrder] = useState(null);
   const [detailOrderResult, setDetailOrderResult] = useState(null);
+  const [deliveryTracking, setDeliveryTracking] = useState(null);
+  const [trackingLoading, setTrackingLoading] = useState(false);
+  const [trackingError, setTrackingError] = useState("");
   const [cancellingOrderId, setCancellingOrderId] = useState(null);
   const [orderActionError, setOrderActionError] = useState("");
   const [placingOrder, setPlacingOrder] =
@@ -739,6 +744,37 @@ function App({ authenticatedUser, onSignOut }) {
     : order && order.order_id === route.orderId && Array.isArray(order.items) ? order : null;
   const detailOrderError = detailOrderResult && detailOrderResult.orderId === route.orderId ? detailOrderResult.error : "";
   const detailOrderLoading = route.page === "order-detail" && !detailOrder && !detailOrderError;
+
+  const refreshOrderDetail = useCallback(async () => {
+    if (route.page !== "order-detail" || !route.orderId) return;
+    const response = await apiRequest(`/api/orders/${encodeURIComponent(route.orderId)}`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error("Order details are unavailable.");
+    setDetailOrderResult({ orderId: route.orderId, order: data, error: "" });
+    setOrder((previous) => previous?.order_id === route.orderId ? data : previous);
+  }, [route.page, route.orderId]);
+
+  const refreshDeliveryTracking = useCallback(async () => {
+    if (route.page !== "order-detail" || !route.orderId) return;
+    setTrackingLoading(true);
+    setTrackingError("");
+    try {
+      const response = await apiRequest(`/api/operations/orders/${encodeURIComponent(route.orderId)}/delivery-tracking`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Delivery tracking is unavailable.");
+      setDeliveryTracking(data);
+    } catch (error) {
+      setTrackingError(error.message || "Delivery tracking is unavailable.");
+    } finally {
+      setTrackingLoading(false);
+    }
+  }, [route.page, route.orderId]);
+
+  useEffect(() => {
+    setDeliveryTracking(null);
+    setTrackingError("");
+    if (route.page === "order-detail") void refreshDeliveryTracking();
+  }, [route.page, route.orderId, refreshDeliveryTracking]);
 
   async function loadMenu(subdomain = getSavedRestaurantSubdomain(), restaurantDetails = false) {
     try {
@@ -1358,7 +1394,11 @@ function App({ authenticatedUser, onSignOut }) {
         delivery_address: Object.fromEntries(
           Object.entries(deliveryAddress).filter(([key]) => key !== "substitution_preference")
         ),
-        substitution_preference: deliveryAddress.substitution_preference || "ask_customer",
+        substitution_preference: ["allow", "ask_customer", "reject"].includes(
+          deliveryAddress.substitution_preference
+        )
+          ? deliveryAddress.substitution_preference
+          : "ask_customer",
       };
       if (appliedCoupon) checkoutBody.coupon_code = appliedCoupon;
       if (appliedLoyaltyPoints > 0) checkoutBody.loyalty_points = appliedLoyaltyPoints;
@@ -1715,7 +1755,7 @@ function App({ authenticatedUser, onSignOut }) {
       pageContent = <OrdersPage navigate={navigate} onReorder={(orderId) => { void sendMessage(null, `Reorder order ${orderId}`); navigate("/assistant"); }} onCancel={cancelOrder} cancellingId={cancellingOrderId} actionError={orderActionError} />;
       break;
     case "order-detail":
-      pageContent = <OrderConfirmationPage order={detailOrder} loading={detailOrderLoading} error={detailOrderError} navigate={navigate} onCancel={cancelOrder} cancelling={cancellingOrderId === route.orderId} actionError={orderActionError} />;
+      pageContent = <OrderConfirmationPage order={detailOrder} loading={detailOrderLoading} error={detailOrderError} navigate={navigate} onCancel={cancelOrder} cancelling={cancellingOrderId === route.orderId} actionError={orderActionError} deliveryTracking={deliveryTracking} trackingLoading={trackingLoading} trackingError={trackingError} onRefreshTracking={refreshDeliveryTracking} onOrderRefresh={refreshOrderDetail} />;
       break;
     case "assistant":
       pageContent = <AssistantPage restaurant={restaurant} messages={messages} input={input} setInput={setInput} sending={sending} onSend={sendMessage} deliveryAddressRequest={deliveryAddressRequest} deliveryAddressDraft={deliveryAddressDraft} deliveryAddressError={deliveryAddressError} onSaveDeliveryAddress={saveChatDeliveryAddress} deliveryOrderReview={deliveryOrderReview} onEditDeliveryAddress={() => { setDeliveryAddressRequest({ missing_fields: [] }); setDeliveryAddressDraft(deliveryOrderReview?.delivery_address || {}); setDeliveryOrderReview(null); }} onConfirmDeliveryOrder={() => void sendMessage(null, "yes")} onCancelCheckout={() => void cancelChatCheckout()} />;
@@ -1731,6 +1771,9 @@ function App({ authenticatedUser, onSignOut }) {
       break;
     case "campaign-admin":
       pageContent = <CampaignAdminPage />;
+      break;
+    case "delivery-zone-admin":
+      pageContent = <DeliveryZoneAdminPage />;
       break;
     case "restaurant-management":
       pageContent = <RestaurantManagementPage />;

@@ -29,13 +29,15 @@ EXPECTED_PORT = 55432
 EXPECTED_SUBDOMAIN = "test"
 
 
-def _designated_test_email() -> str:
+def _designated_test_email(account_name: str = "BATCH12_CUSTOMER_EMAIL") -> str:
+    if account_name not in {"BATCH12_CUSTOMER_EMAIL", "E2E_EMAIL"}:
+        raise ValueError("designated test account unavailable")
     source = Path(__file__).with_name("provision_e2e_user.py")
     module = ast.parse(source.read_text(encoding="utf-8"))
     for node in module.body:
         if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Constant):
             continue
-        if any(isinstance(target, ast.Name) and target.id == "E2E_EMAIL" for target in node.targets):
+        if any(isinstance(target, ast.Name) and target.id == account_name for target in node.targets):
             value = node.value.value
             if isinstance(value, str) and value.strip():
                 return value.strip().lower()
@@ -142,7 +144,7 @@ def snapshot(payload: dict) -> dict:
             connection.execute("BEGIN READ ONLY")
             rows = connection.execute(
                 "SELECT id FROM public.users WHERE lower(trim(email)) = %s",
-                (_designated_test_email(),),
+                (_designated_test_email(payload.get("designated_test_account_email", "BATCH12_CUSTOMER_EMAIL")),),
             ).fetchall()
             if len(rows) != 1:
                 raise ValueError("designated test account is not unique")

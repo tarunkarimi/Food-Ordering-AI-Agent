@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from datetime import datetime
 
 from langchain_core.messages import AIMessage
@@ -9,6 +10,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from src.agents.state import OrderState, Cart
+from src.agents.deterministic_test_provider import DeterministicCheckoutProvider
 from src.agents.prompts.system_prompt import SYSTEM_INSTRUCTION, WELCOME_MSG
 from src.configs.config import config
 from src.services.ai_concurrency import ai_concurrency_limiter
@@ -88,7 +90,10 @@ _tools = [
 ]
 
 
-_model_with_tools = _model.bind_tools(_tools)
+if os.getenv("FOODAI_TEST_PROVIDER") == "deterministic":
+    _model_with_tools = DeterministicCheckoutProvider().bind_tools(_tools)
+else:
+    _model_with_tools = _model.bind_tools(_tools)
 
 
 def _load_persistent_cart(state: OrderState) -> Cart:

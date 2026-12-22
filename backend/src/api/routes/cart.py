@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from decimal import Decimal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -94,6 +95,7 @@ class CartCheckoutRequest(BaseModel):
     delivery_address: DeliveryAddress
     coupon_code: str | None = Field(default=None, max_length=64)
     loyalty_points: int | None = Field(default=None, strict=True, gt=0, le=100000000)
+    substitution_preference: Literal["allow", "ask_customer", "reject"] = "ask_customer"
 
 
 def _find_menu_item(items, *, item_id: str, title: str):
@@ -637,7 +639,11 @@ def checkout_authenticated_cart(
 
     cart_selection = _cart_checkout_selection(cart)
 
-    checkout_selection = {"selection": cart_selection, "delivery_address": delivery_address}
+    checkout_selection = {
+        "selection": cart_selection,
+        "delivery_address": delivery_address,
+        "substitution_preference": request.substitution_preference,
+    }
     if coupon_code is not None:
         checkout_selection["coupon_code"] = coupon_code
     if request.loyalty_points is not None:
@@ -665,6 +671,7 @@ def checkout_authenticated_cart(
                     "_phase": "intent",
                     "selection": cart_selection,
                     "delivery_address": delivery_address,
+                    "substitution_preference": request.substitution_preference,
                     **({"coupon_code": coupon_code} if coupon_code is not None else {}),
                     **(
                         {"loyalty_points": request.loyalty_points}
@@ -710,6 +717,7 @@ def checkout_authenticated_cart(
             "user_id": str(auth.user.id),
             "items": order_items,
             "delivery_address": delivery_address,
+            "substitution_preference": request.substitution_preference,
         }
         if coupon_code is not None:
             payload["coupon_code"] = coupon_code
@@ -927,6 +935,7 @@ def checkout_authenticated_cart(
         "loyalty_points_redeemed": loyalty_points_redeemed,
         "final_total": float(final_total),
         "coupon_code": coupon_code,
+        "substitution_preference": payload.get("substitution_preference", "ask_customer"),
         "price_breakdown": {
             "item_subtotal": f"{Decimal(str(subtotal)):.2f}",
             "eligible_subtotal": f"{eligible_subtotal:.2f}",
@@ -956,6 +965,7 @@ def checkout_authenticated_cart(
             loyalty_points_redeemed=loyalty_points_redeemed,
             final_total=Decimal(str(final_total)),
             coupon_code=coupon_code,
+            substitution_preference=payload.get("substitution_preference", "ask_customer"),
         )
         if coupon_code is not None:
             finalize_promotion_redemption(
@@ -975,6 +985,7 @@ def checkout_authenticated_cart(
         current_checkout_selection = {
             "selection": _cart_checkout_selection(current_cart),
             "delivery_address": delivery_address,
+            "substitution_preference": request.substitution_preference,
         }
         if coupon_code is not None:
             current_checkout_selection["coupon_code"] = coupon_code

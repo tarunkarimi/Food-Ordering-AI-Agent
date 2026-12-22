@@ -5,6 +5,7 @@ from math import isfinite
 import math
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal, Optional
@@ -14,6 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import text
 from order_storage import (
     IdempotencyConflict,
     InsufficientInventory,
@@ -469,7 +471,7 @@ class OrderLifecycleRequest(BaseModel):
     expected_status: str = Field(min_length=1, max_length=32)
     target_status: str = Field(min_length=1, max_length=32)
     actor_user_id: str = Field(min_length=1, max_length=128)
-    actor_role: Literal["customer", "restaurant_partner", "delivery_partner"]
+    actor_role: Literal["customer", "restaurant_partner", "delivery_partner", "administrator"]
 
 
 class SubstitutionProposalRequest(BaseModel):
@@ -487,6 +489,68 @@ class SubstitutionDecisionRequest(BaseModel):
     user_id: str = Field(min_length=1, max_length=128)
     approved: bool
     note: str | None = Field(default=None, max_length=500)
+
+
+def _substitution_decision_replay(
+    payload_json: str | None,
+    actor_user_id: str,
+    request_payload: dict[str, Any],
+    *,
+    expected_order_id: str | None = None,
+    expected_item_id: int | None = None,
+) -> dict[str, Any]:
+    """Validate and return a versioned replay; legacy and malformed rows conflict safely."""
+    try:
+        saved = json.loads(payload_json or "")
+    except (TypeError, ValueError):
+        saved = None
+    if not isinstance(saved, dict):
+        raise HTTPException(status_code=409, detail="Stored substitution decision is not replayable.")
+    if "request" not in saved and "result" not in saved:
+        raise HTTPException(status_code=409, detail="Legacy substitution decision cannot verify this retry.")
+    stored_request = saved.get("request")
+    if (set(saved) != {"version", "request", "result"}
+            or type(saved.get("version")) is not int
+            or saved.get("version") != 1
+            or not isinstance(stored_request, dict)
+            or set(stored_request) != {"user_id", "approved", "note"}
+            or not isinstance(stored_request.get("user_id"), str)
+            or not stored_request["user_id"].strip()
+            or type(stored_request.get("approved")) is not bool
+            or (stored_request.get("note") is not None and not isinstance(stored_request.get("note"), str))
+            or not isinstance(saved.get("result"), dict)
+            or str(actor_user_id) != str(request_payload.get("user_id"))
+            or stored_request != request_payload):
+        raise HTTPException(status_code=409, detail="Idempotency-Key was already used with a different substitution decision.")
+    result = saved["result"]
+    common_valid = (
+        isinstance(result.get("order_id"), str)
+        and bool(result["order_id"])
+        and type(result.get("item_id")) is int
+        and result["item_id"] > 0
+        and (expected_order_id is None or result["order_id"] == expected_order_id)
+        and (expected_item_id is None or result["item_id"] == expected_item_id)
+    )
+    rejected_valid = (
+        result.get("status") == "rejected"
+        and set(result) == {"order_id", "item_id", "status"}
+    )
+    approved_fields = {
+        "order_id", "item_id", "status", "price_delta", "subtotal", "final_total",
+        "original_item_id", "original_title", "original_quantity", "substitute_item_id",
+        "substitute_title", "substitute_quantity", "substitute_unit_price",
+    }
+    numeric_fields = ("price_delta", "subtotal", "final_total", "substitute_unit_price")
+    approved_valid = (
+        result.get("status") == "approved"
+        and set(result) == approved_fields
+        and all(type(result.get(name)) in {int, float} and math.isfinite(result[name]) for name in numeric_fields)
+        and all(isinstance(result.get(name), str) and result[name] for name in ("original_item_id", "original_title", "substitute_item_id", "substitute_title"))
+        and all(type(result.get(name)) is int and result[name] > 0 for name in ("original_quantity", "substitute_quantity"))
+    )
+    if not common_valid or not (rejected_valid or approved_valid):
+        raise HTTPException(status_code=409, detail="Stored substitution decision result is malformed.")
+    return result
 
 
 def require_menu_service_key(
@@ -1472,7 +1536,28 @@ def list_substitutions(
         raise HTTPException(status_code=503, detail="Order storage is temporarily unavailable.") from exc
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found.")
-    return {"order_id": order_id, "substitution_preference": order["substitution_preference"], "items": [item for item in order["items"] if item.get("substitution_status") != "none"]}
+    with repository.sessions() as session:
+        rows = session.execute(text("""
+            SELECT oi.id AS order_item_id,
+                   oi.item_id AS original_item_id,
+                   oi.title,
+                   oi.title AS original_title,
+                   oi.quantity,
+                   oi.unit_price AS base_price,
+                   oi.unit_price AS original_unit_price,
+                   oi.substitution_status,
+                   oi.substitute_item_id,
+                   oi.substitute_title,
+                   oi.substitute_quantity,
+                   oi.substitute_unit_price,
+                   oi.substitution_note,
+                   oi.substitution_expires_at
+            FROM menu_backend.order_items oi
+            WHERE oi.order_id=:o
+            ORDER BY oi.position, oi.id
+        """), {"o": order_id}).mappings().all()
+    items = [dict(row) for row in rows]
+    return {"order_id": order_id, "substitution_preference": order["substitution_preference"], "items": items}
 
 
 @app.post("/orders/{order_id}/substitutions/{item_id}/propose", dependencies=[Depends(require_menu_service_key)])
@@ -1481,12 +1566,17 @@ def propose_substitution(
     item_id: int,
     request: SubstitutionProposalRequest,
     subdomain: str = Query(..., min_length=1),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     repository: OrderRepository = Depends(get_order_repository),
 ):
     if request.actor_role != "restaurant_partner":
         raise HTTPException(status_code=403, detail="Only the store can propose a substitute.")
     try:
         with repository.sessions() as session, session.begin():
+            if idempotency_key:
+                replay = session.execute(text("SELECT payload_json FROM menu_backend.substitution_events WHERE order_id=:o AND order_item_id=:i AND action='proposal' AND idempotency_key=:k"), {"o": order_id, "i": item_id, "k": idempotency_key}).scalar_one_or_none()
+                if replay:
+                    return json.loads(replay)
             item = _substitution_item(session, order_id=order_id, item_id=item_id, user_id=request.user_id, subdomain=subdomain)
             if item is None:
                 raise HTTPException(status_code=404, detail="Order item not found.")
@@ -1494,14 +1584,20 @@ def propose_substitution(
                 raise HTTPException(status_code=409, detail="Substitutions are no longer allowed for this order.")
             if item["substitution_preference"] == "reject":
                 raise HTTPException(status_code=409, detail="The customer does not allow substitutions.")
+            if item["substitution_status"] == "proposed":
+                if str(item["substitute_item_id"]) == request.substitute_item_id and int(item["substitute_quantity"]) == request.quantity:
+                    return {"order_id": order_id, "item_id": item_id, "status": "proposed", "substitute_item_id": item["substitute_item_id"], "substitute_title": item["substitute_title"], "substitute_quantity": item["substitute_quantity"], "substitute_unit_price": float(item["substitute_unit_price"]), "note": item["substitution_note"]}
+                raise HTTPException(status_code=409, detail="This item already has a pending substitution proposal.")
             candidate = session.execute(text("SELECT id,title,price,is_available FROM menu_backend.menu_items WHERE id=:i AND restaurant_subdomain=:s"), {"i": request.substitute_item_id, "s": subdomain}).mappings().first()
             if candidate is None or not candidate["is_available"]:
                 raise HTTPException(status_code=409, detail="The proposed substitute is unavailable.")
+            response_body = {"order_id": order_id, "item_id": item_id, "status": "proposed", "substitute_item_id": candidate["id"], "substitute_title": candidate["title"], "substitute_quantity": request.quantity, "substitute_unit_price": float(candidate["price"]), "note": request.note}
             session.execute(text("""UPDATE menu_backend.order_items SET substitution_status='proposed', substitute_item_id=:si,
                 substitute_title=:st, substitute_quantity=:sq, substitute_unit_price=:sp, substitution_note=:n,
-                substitution_resolved_at=NULL WHERE id=:id"""), {"si": candidate["id"], "st": candidate["title"], "sq": request.quantity, "sp": candidate["price"], "n": request.note, "id": item_id})
+                substitution_resolved_at=NULL, substitution_expires_at=now() + interval '30 minutes' WHERE id=:id"""), {"si": candidate["id"], "st": candidate["title"], "sq": request.quantity, "sp": candidate["price"], "n": request.note, "id": item_id})
+            session.execute(text("INSERT INTO menu_backend.substitution_events (order_id,order_item_id,action,actor_user_id,idempotency_key,payload_json) VALUES (:o,:i,'proposal',:a,:k,:p)"), {"o": order_id, "i": item_id, "a": request.actor_user_id, "k": idempotency_key, "p": json.dumps(response_body, separators=(",", ":"))})
             session.flush()
-        return {"order_id": order_id, "item_id": item_id, "status": "proposed", "substitute_item_id": candidate["id"], "substitute_title": candidate["title"], "substitute_quantity": request.quantity, "substitute_unit_price": float(candidate["price"]), "note": request.note}
+        return response_body
     except InsufficientInventory as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HTTPException:
@@ -1516,26 +1612,76 @@ def decide_substitution(
     item_id: int,
     request: SubstitutionDecisionRequest,
     subdomain: str = Query(..., min_length=1),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     repository: OrderRepository = Depends(get_order_repository),
 ):
+    if idempotency_key is None or not idempotency_key.strip() or len(idempotency_key.strip()) > 128:
+        raise HTTPException(status_code=422, detail="A valid Idempotency-Key between 1 and 128 characters is required.")
+    idempotency_key = idempotency_key.strip()
+    normalized_user_id = request.user_id.strip()
+    normalized_note = request.note.strip() if request.note and request.note.strip() else None
+    request_payload = {
+        "user_id": normalized_user_id,
+        "approved": request.approved,
+        "note": normalized_note,
+    }
+    expired = False
     try:
         with repository.sessions() as session, session.begin():
-            item = _substitution_item(session, order_id=order_id, item_id=item_id, user_id=request.user_id, subdomain=subdomain)
+            # Lock the proposal row before looking up an idempotency record.
+            # Concurrent retries can otherwise both miss the event row, after
+            # which the loser observes a completed proposal and returns 409
+            # instead of replaying the winner's result.
+            item = _substitution_item(
+                session,
+                order_id=order_id,
+                item_id=item_id,
+                user_id=normalized_user_id,
+                subdomain=subdomain,
+            )
             if item is None:
                 raise HTTPException(status_code=404, detail="Order item not found.")
+            replay_row = session.execute(text("SELECT actor_user_id,payload_json FROM menu_backend.substitution_events WHERE order_id=:o AND order_item_id=:i AND action='decision' AND idempotency_key=:k FOR UPDATE"), {"o": order_id, "i": item_id, "k": idempotency_key}).mappings().first()
+            if replay_row:
+                return _substitution_decision_replay(
+                    replay_row["payload_json"], replay_row["actor_user_id"], request_payload,
+                    expected_order_id=order_id, expected_item_id=item_id,
+                )
+            if item["substitution_status"] == "unavailable":
+                expiry_event = session.execute(text("SELECT 1 FROM menu_backend.substitution_events WHERE order_id=:o AND order_item_id=:i AND action='expiry'"), {"o": order_id, "i": item_id}).first()
+                if expiry_event:
+                    raise HTTPException(status_code=409, detail="This substitution proposal has expired.")
             if item["substitution_status"] != "proposed":
                 raise HTTPException(status_code=409, detail="This item has no pending substitution proposal.")
-            if not request.approved:
-                session.execute(text("UPDATE menu_backend.order_items SET substitution_status='rejected', substitution_note=:n, substitution_resolved_at=now() WHERE id=:id"), {"n": request.note or "Customer rejected substitute", "id": item_id})
-                return {"order_id": order_id, "item_id": item_id, "status": "rejected"}
-            if item["substitution_preference"] == "reject":
+            if item["substitution_expires_at"] is not None and item["substitution_expires_at"] <= datetime.now(timezone.utc):
+                session.execute(text("UPDATE menu_backend.order_items SET substitution_status='unavailable', substitution_resolved_at=now(), substitution_note='Substitution proposal expired' WHERE id=:id"), {"id": item_id})
+                expiry_payload = {"order_id": order_id, "item_id": item_id, "status": "expired"}
+                session.execute(text("INSERT INTO menu_backend.substitution_events (order_id,order_item_id,action,actor_user_id,idempotency_key,payload_json) VALUES (:o,:i,'expiry',:a,:k,:p) ON CONFLICT (order_id,order_item_id,action,idempotency_key) DO NOTHING"), {
+                    "o": order_id, "i": item_id, "a": normalized_user_id,
+                    "k": f"expiry:{item_id}",
+                    "p": json.dumps(expiry_payload, separators=(",", ":")),
+                })
+                expired = True
+            if expired:
+                response_body = {"order_id": order_id, "item_id": item_id, "status": "expired"}
+            elif not request.approved:
+                response_body = {"order_id": order_id, "item_id": item_id, "status": "rejected"}
+                session.execute(text("UPDATE menu_backend.order_items SET substitution_status='rejected', substitution_note=:n, substitution_resolved_at=now(), substitution_expires_at=NULL WHERE id=:id"), {"n": normalized_note or "Customer rejected substitute", "id": item_id})
+            elif not expired and item["substitution_preference"] == "reject":
                 raise HTTPException(status_code=409, detail="The customer does not allow substitutions.")
-            _adjust_tracked_stock(session, subdomain=subdomain, item_id=item["substitute_item_id"], delta=-int(item["substitute_quantity"]), actor_user_id=request.user_id, reason=f"Approved substitution for {order_id}")
-            _adjust_tracked_stock(session, subdomain=subdomain, item_id=item["item_id"], delta=int(item["quantity"]), actor_user_id=request.user_id, reason=f"Original item release for {order_id}")
-            delta = (float(item["substitute_unit_price"]) * int(item["substitute_quantity"])) - (float(item["unit_price"]) * int(item["quantity"]))
-            session.execute(text("UPDATE menu_backend.orders SET subtotal=subtotal+:d, final_total=final_total+:d, updated_at=now() WHERE id=:id"), {"d": delta, "id": order_id})
-            session.execute(text("UPDATE menu_backend.order_items SET substitution_status='approved', substitution_note=:n, substitution_resolved_at=now() WHERE id=:id"), {"n": request.note or "Customer approved substitute", "id": item_id})
-            return {"order_id": order_id, "item_id": item_id, "status": "approved", "price_delta": round(delta, 2)}
+            elif not expired:
+                _adjust_tracked_stock(session, subdomain=subdomain, item_id=item["substitute_item_id"], delta=-int(item["substitute_quantity"]), actor_user_id=normalized_user_id, reason=f"Approved substitution for {order_id}")
+                _adjust_tracked_stock(session, subdomain=subdomain, item_id=item["item_id"], delta=int(item["quantity"]), actor_user_id=normalized_user_id, reason=f"Original item release for {order_id}")
+                delta = (float(item["substitute_unit_price"]) * int(item["substitute_quantity"])) - (float(item["unit_price"]) * int(item["quantity"]))
+                session.execute(text("UPDATE menu_backend.orders SET subtotal=subtotal+:d, final_total=final_total+:d, updated_at=now() WHERE id=:id"), {"d": delta, "id": order_id})
+                response_body = {"order_id": order_id, "item_id": item_id, "status": "approved", "price_delta": round(delta, 2), "subtotal": round(float(item["order_subtotal"]) + delta, 2), "final_total": round(float(item["order_final_total"]) + delta, 2), "original_item_id": item["item_id"], "original_title": item["title"], "original_quantity": item["quantity"], "substitute_item_id": item["substitute_item_id"], "substitute_title": item["substitute_title"], "substitute_quantity": item["substitute_quantity"], "substitute_unit_price": float(item["substitute_unit_price"])}
+                session.execute(text("UPDATE menu_backend.order_items SET substitution_status='approved', substitution_note=:n, substitution_resolved_at=now(), substitution_expires_at=NULL WHERE id=:id"), {"n": normalized_note or "Customer approved substitute", "id": item_id})
+            if not expired:
+                stored = {"version": 1, "request": request_payload, "result": response_body}
+                session.execute(text("INSERT INTO menu_backend.substitution_events (order_id,order_item_id,action,actor_user_id,idempotency_key,payload_json) VALUES (:o,:i,'decision',:a,:k,:p)"), {"o": order_id, "i": item_id, "a": normalized_user_id, "k": idempotency_key, "p": json.dumps(stored, separators=(",", ":"))})
+        if expired:
+            raise HTTPException(status_code=409, detail="This substitution proposal has expired.")
+        return response_body
     except InsufficientInventory as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HTTPException:

@@ -141,7 +141,7 @@ test("cancellation rejects a mismatched order response and leaves displayed stat
 
   await page.getByRole("button", { name: "Cancel order" }).click();
 
-  await expect(page.locator(".page-error")).toContainText("did not confirm cancellation");
+  await expect(page.locator(".page-error").filter({ hasText: "did not confirm cancellation" })).toBeVisible();
   await expect(page.getByText("confirmed", { exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "This order was cancelled." })).toHaveCount(0);
   expect(requests).toContain(`DELETE /api/cart/orders/${ORDER_ID}`);

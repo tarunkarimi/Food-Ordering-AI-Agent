@@ -13,6 +13,7 @@ test("grocery owner manages a product and customer catalog reflects availability
     items: [],
     inventory: [],
     nextId: 1,
+    unexpected: [],
   };
   await page.addInitScript((user) => {
     localStorage.setItem("food_agent_access_token", "grocery-owner-token");
@@ -35,9 +36,12 @@ test("grocery owner manages a product and customer catalog reflects availability
     if (path.endsWith("/availability") && method === "GET") return route.fulfill({ json: { accepting_orders: true, temporary_closure_reason: "", schedules: [] } });
     if (path.endsWith("/staff") && method === "GET") return route.fulfill({ json: { staff: [] } });
     if (path.endsWith("/promotions") && method === "GET") return route.fulfill({ json: { promotions: [] } });
+    if (path.endsWith("/brands") && method === "GET") return route.fulfill({ json: { brands: [] } });
+    if (path.endsWith("/reviews") && method === "GET") return route.fulfill({ json: { reviews: [], average_rating: null, total: 0 } });
     if (path.endsWith("/analytics")) return route.fulfill({ json: { days: 30, summary: { total_orders: 0, gross_sales: "0", average_order_value: "0" }, trend: [] } });
     if (path === "/menu-api/restaurants/fresh-mart") return route.fulfill({ json: { subdomain: "fresh-mart", name: "Fresh Mart", restaurant_name: "Fresh Mart", business_type: "grocery", items: state.items, categories: state.categories, item_count: state.items.length, total_item_count: state.items.length, available_item_count: state.items.filter((item) => item.is_available).length } });
     if (path === "/api/restaurants/favorites") return route.fulfill({ json: { favorites: [] } });
+    if (path.startsWith("/api/")) { state.unexpected.push(`${method} ${path}`); return route.fulfill({ status: 404, json: { detail: "Unexpected isolated API request." } }); }
     if (url.origin === "http://127.0.0.1:5173") return route.continue();
     return route.abort();
   });
@@ -57,4 +61,5 @@ test("grocery owner manages a product and customer catalog reflects availability
   const catalog = await page.evaluate(async () => (await fetch("/menu-api/restaurants/fresh-mart")).json());
   expect(catalog.business_type).toBe("grocery");
   expect(catalog.items[0]).toMatchObject({ title: "Bananas", unit_label: "kg", available: true });
+  expect(state.unexpected).toEqual([]);
 });

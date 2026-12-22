@@ -10,6 +10,8 @@ services:
     healthCheckPath: /ready
     autoDeployTrigger: checksPass
     envVars:
+      - key: APP_ENV
+        value: production
       - key: GOOGLE_API_KEY
         sync: false
       - key: DATABASE_URL
@@ -40,6 +42,8 @@ services:
     healthCheckPath: /ready
     autoDeployTrigger: checksPass
     envVars:
+      - key: APP_ENV
+        value: production
       - key: MENU_DATABASE_URL
         sync: false
       - key: MENU_SERVICE_API_KEY

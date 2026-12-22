@@ -1,7 +1,7 @@
-﻿fastapi>=0.115.14
-uvicorn>=0.35.0
-pydantic>=2.0.0
-python-dotenv>=1.1.1
-SQLAlchemy>=2.0.36,<3.0.0
-psycopg[binary]>=3.2.3,<4.0.0
-alembic>=1.14.0,<2.0.0
+fastapi==0.141.1
+uvicorn==0.52.3
+pydantic==2.13.4
+python-dotenv==1.2.3
+SQLAlchemy==2.0.52
+psycopg[binary]==3.3.5
+alembic==1.19.2

@@ -5,8 +5,12 @@ from math import isfinite
 import math
 import os
 import re
+import time
+from uuid import uuid4
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal, Optional
 
@@ -57,6 +61,7 @@ def _log_order_event(event: str, *, level: int = logging.INFO, **fields: Any) ->
 # ------------------------------------------------------------------
 
 PORT = int(os.getenv("PORT", "8000"))
+APP_ENV = os.getenv("APP_ENV", "development").strip().casefold()
 MENU_SERVICE_API_KEY = os.getenv("MENU_SERVICE_API_KEY", "").strip()
 if len(MENU_SERVICE_API_KEY) < 32:
     logger.warning(
@@ -71,15 +76,83 @@ if not os.getenv("MENU_DATABASE_URL", "").strip():
     )
 
 
+def validate_runtime_configuration() -> None:
+    """Fail closed for incomplete production configuration without echoing values."""
+    if APP_ENV not in {"development", "test", "production"}:
+        raise RuntimeError("APP_ENV must be development, test, or production")
+    if APP_ENV != "production":
+        return
+    database = urlparse(os.getenv("MENU_DATABASE_URL", "").strip())
+    origins = [value.strip() for value in os.getenv("FRONTEND_ORIGINS", "").split(",") if value.strip()]
+    if (len(MENU_SERVICE_API_KEY) < 32
+            or MENU_SERVICE_API_KEY.casefold() in {"changeme", "change-me", "replace-me"}):
+        raise RuntimeError("MENU_SERVICE_API_KEY must be configured for production")
+    if (database.scheme not in {"postgres", "postgresql", "postgresql+psycopg"}
+            or not database.hostname or not database.username or not database.password):
+        raise RuntimeError("MENU_DATABASE_URL must be a PostgreSQL URL in production")
+    if database.hostname in {"localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError("MENU_DATABASE_URL must not target a local database in production")
+    if parse_qs(database.query).get("sslmode", [""])[0].casefold() not in {"require", "verify-ca", "verify-full"}:
+        raise RuntimeError("MENU_DATABASE_URL must require TLS in production")
+    if not origins or any(
+        urlparse(origin).scheme != "https"
+        or not urlparse(origin).hostname
+        or urlparse(origin).username
+        or urlparse(origin).password
+        or urlparse(origin).path not in {"", "/"}
+        or urlparse(origin).query
+        or urlparse(origin).fragment
+        or "*" in origin
+        for origin in origins
+    ):
+        raise RuntimeError("FRONTEND_ORIGINS must contain HTTPS origins in production")
+
+
 # ------------------------------------------------------------------
 # Application
 # ------------------------------------------------------------------
+
+@asynccontextmanager
+async def application_lifespan(_app: FastAPI):
+    validate_runtime_configuration()
+    yield
+
 
 app = FastAPI(
     title="Food Ordering Menu Backend",
     description="Menu and order service for the Food Ordering AI Agent",
     version="1.0.0",
+    lifespan=application_lifespan,
 )
+
+
+@app.middleware("http")
+async def request_correlation(request, call_next):
+    started = time.monotonic()
+    supplied = request.headers.get("x-request-id", "")
+    request_id = supplied if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", supplied) else uuid4().hex
+    request.state.request_id = request_id
+    try:
+        response = await call_next(request)
+    except Exception as error:
+        _log_order_event(
+            "http_request_failed",
+            level=logging.ERROR,
+            request_id=request_id,
+            method=request.method,
+            error_type=type(error).__name__,
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
+        raise
+    response.headers["X-Request-ID"] = request_id
+    _log_order_event(
+        "http_request_completed",
+        request_id=request_id,
+        method=request.method,
+        status_code=response.status_code,
+        duration_ms=round((time.monotonic() - started) * 1000),
+    )
+    return response
 
 
 # Allow the deployed frontend and local development frontend to call this API.

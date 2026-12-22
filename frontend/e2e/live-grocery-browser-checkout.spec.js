@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
+import process from "node:process";
 import { resolve } from "node:path";
 import { expect, request, test } from "@playwright/test";
 
 const backendDirectory = resolve(process.cwd(), "..", "backend");
-const python = resolve(backendDirectory, ".venv", "Scripts", "python.exe");
+const python = resolve(backendDirectory, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 const groceryDbSupport = resolve(backendDirectory, "scripts", "grocery_substitution_e2e_db_support.py");
 
 function substitutionSnapshot(orderId, itemId, userId) {

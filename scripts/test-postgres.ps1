@@ -1,6 +1,6 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [ValidateSet("Start", "Status", "Verify", "RunDbTests", "RunBrowserTests", "Stop")]
+    [ValidateSet("Start", "Status", "Verify", "RunDbTests", "RunBrowserTests", "RunSmoke", "Stop")]
     [string]$Action = "Status",
     [string]$PlaywrightGrep = "",
     [string]$PlaywrightOutput = "test-results-batch12-complete",
@@ -549,6 +549,7 @@ function Run-DatabaseTests {
 }
 
 function Run-BrowserTests {
+    param([switch]$SmokeOnly)
     $snapshot = Assert-OwnedContainer
     if (-not $snapshot.Running) { throw "The verified disposable PostgreSQL service is not running." }
     Verify-TestDatabase
@@ -556,11 +557,12 @@ function Run-BrowserTests {
     $password = Get-LocalPassword
     $escapedPassword = [Uri]::EscapeDataString($password)
     $url = "postgresql+psycopg://${DatabaseUser}:${escapedPassword}@127.0.0.1:${Port}/${DatabaseName}"
-    $names = @("DATABASE_URL", "MIGRATION_DATABASE_URL", "TEST_DATABASE_URL", "TEST_DATABASE_NAME", "TEST_DATABASE_CONFIRMATION", "POSTGRES_TEST_PASSWORD", "MENU_DATABASE_URL", "MENU_MIGRATION_DATABASE_URL", "MENU_TEST_DATABASE_NAME", "MENU_TEST_DATABASE_CONFIRMATION", "MENU_SERVICE_API_KEY", "MENU_BACKEND_URL", "JWT_SECRET_KEY", "GOOGLE_API_KEY", "PORT", "FOODAI_TEST_PROVIDER")
+    $names = @("APP_ENV", "DATABASE_URL", "MIGRATION_DATABASE_URL", "TEST_DATABASE_URL", "TEST_DATABASE_NAME", "TEST_DATABASE_CONFIRMATION", "POSTGRES_TEST_PASSWORD", "MENU_DATABASE_URL", "MENU_MIGRATION_DATABASE_URL", "MENU_TEST_DATABASE_NAME", "MENU_TEST_DATABASE_CONFIRMATION", "MENU_SERVICE_API_KEY", "MENU_BACKEND_URL", "JWT_SECRET_KEY", "GOOGLE_API_KEY", "PORT", "FOODAI_TEST_PROVIDER", "FOODAI_SMOKE_FRONTEND_URL", "FOODAI_SMOKE_BACKEND_URL", "FOODAI_SMOKE_MENU_URL")
     $saved = @{}
     foreach ($name in $names) { $saved[$name] = @{ Exists = Test-Path "Env:$name"; Value = [Environment]::GetEnvironmentVariable($name, "Process") } }
     $backendProcess = $null
     $menuProcess = $null
+    $frontendProcess = $null
     $logDirectory = Join-Path ([IO.Path]::GetTempPath()) "food-ordering-batch12-browser-services"
     New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
     $backendOut = Join-Path $logDirectory "backend.out.log"
@@ -568,6 +570,7 @@ function Run-BrowserTests {
     $menuOut = Join-Path $logDirectory "menu.out.log"
     $menuErr = Join-Path $logDirectory "menu.err.log"
     try {
+        $env:APP_ENV = "test"
         $env:DATABASE_URL = $url
         $env:MIGRATION_DATABASE_URL = $url
         $env:TEST_DATABASE_URL = $url
@@ -620,6 +623,25 @@ function Run-BrowserTests {
             if (-not $ready) { throw "A local service did not become healthy at $endpoint." }
         }
 
+        $frontendDirectory = Join-Path $Root "frontend"
+        $frontendOut = Join-Path $logDirectory "frontend-smoke.out.log"
+        $frontendErr = Join-Path $logDirectory "frontend-smoke.err.log"
+        $frontendProcess = Start-Process -FilePath "node.exe" -ArgumentList @("node_modules/vite/bin/vite.js", "--host", "127.0.0.1") -WorkingDirectory $frontendDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput $frontendOut -RedirectStandardError $frontendErr
+        $frontendReady = $false
+        for ($attempt = 0; $attempt -lt 90; $attempt++) {
+            try {
+                $response = Invoke-WebRequest -Uri "http://127.0.0.1:5173/" -TimeoutSec 2 -UseBasicParsing
+                if ($response.StatusCode -eq 200) { $frontendReady = $true; break }
+            } catch { Start-Sleep -Milliseconds 500 }
+        }
+        if (-not $frontendReady) { throw "Local frontend did not become available for deployment smoke verification." }
+        $env:FOODAI_SMOKE_FRONTEND_URL = "http://127.0.0.1:5173"
+        $env:FOODAI_SMOKE_BACKEND_URL = "http://127.0.0.1:8001"
+        $env:FOODAI_SMOKE_MENU_URL = "http://127.0.0.1:8002"
+        & $BackendPython (Join-Path $Root "scripts\deployment_smoke.py")
+        if ($LASTEXITCODE -ne 0) { throw "Local read-only deployment smoke verification failed." }
+        if ($SmokeOnly) { return }
+
         Push-Location (Join-Path $Root "frontend")
         try {
             $playwrightArguments = @("exec", "--", "playwright", "test", "--reporter=line", "--output=$PlaywrightOutput")
@@ -628,7 +650,7 @@ function Run-BrowserTests {
             if ($LASTEXITCODE -ne 0) { throw "The full frontend Playwright suite failed with exit code $LASTEXITCODE." }
         } finally { Pop-Location }
     } finally {
-        foreach ($process in @($menuProcess, $backendProcess)) {
+        foreach ($process in @($frontendProcess, $menuProcess, $backendProcess)) {
             if ($null -ne $process) {
                 $current = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
                 if ($null -ne $current) { Stop-Process -Id $process.Id -ErrorAction SilentlyContinue }
@@ -656,6 +678,7 @@ switch ($Action) {
     "Verify" { Verify-TestDatabase }
     "RunDbTests" { Run-DatabaseTests }
     "RunBrowserTests" { Run-BrowserTests }
+    "RunSmoke" { Run-BrowserTests -SmokeOnly }
     "Stop" {
         Stop-TestDatabase
     }

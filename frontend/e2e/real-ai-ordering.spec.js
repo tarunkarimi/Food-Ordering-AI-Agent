@@ -1,13 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import process from "node:process";
 import { expect, test } from "@playwright/test";
 
 test.use({ screenshot: "off", video: "off", trace: "off" });
 
 const frontendDirectory = process.cwd();
 const backendDirectory = resolve(frontendDirectory, "..", "backend");
-const python = resolve(backendDirectory, ".venv", "Scripts", "python.exe");
+const python = resolve(backendDirectory, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 const databaseSupport = resolve(backendDirectory, "scripts", "real_cart_e2e_db_support.py");
 const address = {
   recipient_name: `Synthetic AI E2E Recipient ${randomUUID().slice(0, 8).toUpperCase()}`,

@@ -21,13 +21,13 @@ def wait_for_menu_backend(server, thread, base_url, server_errors, *, timeout=30
         if not thread.is_alive():
             break
         # `started` means Uvicorn bound its listener and completed lifespan.
-        # The DB engines are lazy, so `/health` separately proves DB readiness.
+        # `/ready` validates the migrated order and catalog schemas.
         if not server.started:
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             continue
         try:
             response = requests.get(
-                f"{base_url}/health",
+                f"{base_url}/ready",
                 timeout=(0.5, 2.0),
             )
             try:

@@ -26,6 +26,7 @@ class Config(BaseSettings):
     # Downstream HTTP reliability.
     DOWNSTREAM_REQUEST_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0)
     DOWNSTREAM_READ_RETRIES: int = Field(default=1, ge=0)
+    READINESS_REQUEST_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0, le=10)
 
     # Database resource limits.
     DB_POOL_SIZE: int = Field(default=5, gt=0)

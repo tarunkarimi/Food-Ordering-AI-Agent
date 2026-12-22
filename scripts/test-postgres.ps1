@@ -605,7 +605,7 @@ function Run-BrowserTests {
             $menuProcess = Start-Process -FilePath $BackendPython -ArgumentList @("main.py") -WorkingDirectory $menuDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput $menuOut -RedirectStandardError $menuErr
         } finally { Pop-Location }
 
-        foreach ($endpoint in @("http://127.0.0.1:8001/health", "http://127.0.0.1:8002/health")) {
+        foreach ($endpoint in @("http://127.0.0.1:8001/ready", "http://127.0.0.1:8002/ready")) {
             $ready = $false
             for ($attempt = 0; $attempt -lt 90; $attempt++) {
                 $request = [System.Net.WebRequest]::Create($endpoint)

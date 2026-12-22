@@ -928,19 +928,27 @@ def search_products(
 # ------------------------------------------------------------------
 
 @app.get("/health")
-def health_check(
-    repository: OrderRepository = Depends(get_order_repository),
-    catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
-):
-    try:
-        repository.health()
-        if not catalog_repository.health():
-            raise HTTPException(status_code=503, detail="Restaurant catalog is unavailable.")
-    except OrderStorageUnavailable as exc:
-        raise HTTPException(status_code=503, detail="Order storage is unavailable.") from exc
+def health_check():
+    """Report that the process can answer HTTP requests."""
     return {
         "status": "ok",
         "service": "menu-backend",
+    }
+
+
+@app.get("/ready")
+def readiness_check():
+    """Report readiness only when order storage and the catalog are usable."""
+    try:
+        repository = get_order_repository()
+        catalog_repository = get_catalog_repository()
+        if not repository.health() or not catalog_repository.health():
+            raise HTTPException(status_code=503, detail="Menu service dependencies are unavailable.")
+    except (HTTPException, OrderStorageUnavailable, SQLAlchemyError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="Menu service dependencies are unavailable.") from exc
+    return {
+        "status": "ready",
+        "checks": {"orders": "ok", "catalog": "ok"},
     }
 
 

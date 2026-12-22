@@ -67,7 +67,10 @@ def test_readiness_cache_is_safe_under_concurrent_access():
     with patch(
         "src.observability.health.check_database",
         return_value={"status": "ok"},
-    ) as check:
+    ) as check, patch(
+        "src.observability.health.check_menu_backend",
+        return_value={"status": "ok"},
+    ):
 
         def worker(_):
             return health.get_readiness()

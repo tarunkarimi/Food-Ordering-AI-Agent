@@ -309,7 +309,55 @@ def test_health_endpoint():
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "ok"
+    assert response.json() == {"status": "ok", "service": "menu-backend"}
+
+
+def test_health_endpoint_stays_live_when_storage_is_unavailable(monkeypatch):
+    def unavailable_repository():
+        raise RuntimeError("private storage configuration")
+
+    monkeypatch.setattr(menu_main, "get_order_repository", unavailable_repository)
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "service": "menu-backend"}
+
+
+def test_readiness_endpoint_checks_order_and_catalog_dependencies(monkeypatch):
+    monkeypatch.setattr(menu_main, "get_order_repository", lambda: repository)
+    monkeypatch.setattr(menu_main, "get_catalog_repository", lambda: MemoryCatalogRepository())
+
+    response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "checks": {"orders": "ok", "catalog": "ok"}}
+
+
+def test_readiness_endpoint_fails_closed_without_exposing_storage_error(monkeypatch):
+    def unavailable_repository():
+        raise RuntimeError("private database credentials and host")
+
+    monkeypatch.setattr(menu_main, "get_order_repository", unavailable_repository)
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Menu service dependencies are unavailable."}
+    assert "private database" not in response.text
+
+
+def test_readiness_endpoint_fails_when_order_repository_reports_unready(monkeypatch):
+    class UnreadyOrderRepository:
+        def health(self):
+            return False
+
+    monkeypatch.setattr(menu_main, "get_order_repository", lambda: UnreadyOrderRepository())
+    monkeypatch.setattr(menu_main, "get_catalog_repository", lambda: MemoryCatalogRepository())
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
 
 
 def test_order_endpoints_reject_unauthenticated_service_calls():
@@ -347,18 +395,16 @@ def test_order_endpoints_fail_closed_when_service_key_is_not_configured(monkeypa
     assert "at least 32 characters" in response.json()["detail"]
 
 
-def test_missing_menu_database_url_returns_actionable_health_response(monkeypatch):
+def test_missing_menu_database_url_returns_unready_response(monkeypatch):
     monkeypatch.delenv("MENU_DATABASE_URL", raising=False)
     get_order_repository.cache_clear()
-    repository_override = app.dependency_overrides.pop(get_order_repository)
     try:
-        response = client.get("/health")
+        response = client.get("/ready")
     finally:
-        app.dependency_overrides[get_order_repository] = repository_override
+        get_order_repository.cache_clear()
 
     assert response.status_code == 503
-    assert "MENU_DATABASE_URL" in response.json()["detail"]
-    assert "persisted orders" in response.json()["detail"]
+    assert response.json()["detail"] == "Menu service dependencies are unavailable."
 
 
 def test_valid_menu_request():

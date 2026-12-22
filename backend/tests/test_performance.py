@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from statistics import mean
 import time
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -54,13 +55,17 @@ def test_metrics_endpoint_performance():
 def test_ready_endpoint_uses_cached_database_check():
     health.reset_readiness_cache()
 
-    first = client.get("/ready")
-    assert first.status_code == 200
+    with (
+        patch("src.observability.health.check_database", return_value={"status": "ok"}),
+        patch("src.observability.health.check_menu_backend", return_value={"status": "ok"}),
+    ):
+        first = client.get("/ready")
+        assert first.status_code == 200
 
-    latencies = _latency_ms(
-        lambda: client.get("/ready"),
-        iterations=10,
-    )
+        latencies = _latency_ms(
+            lambda: client.get("/ready"),
+            iterations=10,
+        )
 
     average = mean(latencies)
     p95 = sorted(latencies)[int(len(latencies) * 0.95) - 1]

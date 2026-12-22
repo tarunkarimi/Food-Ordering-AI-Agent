@@ -107,8 +107,16 @@ def create_app() -> FastAPI:
     @app.get("/ready")
     def readiness():
         result = get_readiness()
-        status_code = 200 if result.get("status") == "ready" else 503
-        return JSONResponse(status_code=status_code, content=result)
+        ready = result.get("status") == "ready"
+        safe_result = {
+            "status": "ready" if ready else "not_ready",
+            "checks": {
+                name: {"status": "ok" if check.get("status") == "ok" else "error"}
+                for name, check in result.get("checks", {}).items()
+                if isinstance(check, dict)
+            },
+        }
+        return JSONResponse(status_code=200 if ready else 503, content=safe_result)
 
     @app.get("/health")
     def health_check():

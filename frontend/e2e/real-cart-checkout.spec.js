@@ -359,11 +359,27 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     await expect(page.getByText("Your cart is empty", { exact: true })).toBeVisible();
   } catch (error) {
     const location = String(error?.stack || "").match(/real-cart-checkout\.spec\.js:\d+:\d+/)?.[0];
+    const assertion = String(error?.message || error?.name || "Error")
+      .split("\n", 1)[0]
+      .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email]")
+      .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[token]")
+      .replace(/https?:\/\/[^\s)]+/gi, "[url]")
+      .slice(0, 220);
+    const expectedText = String(error?.message || "").match(/Expected substring:\s*([^\r\n]+)/)?.[1]?.slice(0, 100) || "unavailable";
     const statusSummary = apiStatuses.map(({ method, path, status }) => `${method} ${path}=${status}`).join(",");
     const uiSummary = loginUiState
       ? `;login_ui=${Object.entries(loginUiState).map(([name, visible]) => `${name}:${visible}`).join(",")};page_errors=${pageErrors.join("|") || "none"}`
       : "";
-    testFailure = `${stage};${location || error?.name || "Error"};login_status=${loginStatus ?? "no_response"};api=${statusSummary || "none"}${uiSummary}`;
+    let itemSummary = "";
+    if (selectedItem) {
+      try {
+        const rendered = await page.locator(".order-detail-card").innerText();
+        const itemLines = rendered.split(/\r?\n/).map((line) => line.trim()).filter((line) => /\d+\s*[×x]/i.test(line));
+        itemSummary = `;item_expected=${String(selectedItem.title).slice(0, 100)};price_expected=${selectedUnitPrice?.toFixed(2) || "none"};matcher_expected=${expectedText};item_rendered=${itemLines.join("|").slice(0, 140) || "none"}`;
+      } catch { itemSummary = ";item_rendered=unavailable"; }
+    }
+    testFailure = `${stage};${location || error?.name || "Error"};assertion=${assertion};login_status=${loginStatus ?? "no_response"};api=${statusSummary || "none"}${itemSummary}${uiSummary}`;
   } finally {
     if (authSessionId) {
       try {

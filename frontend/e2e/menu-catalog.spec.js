@@ -25,6 +25,7 @@ test("expanded menu is organized, searchable, filterable and keeps cross-categor
   const unexpected = [];
   const cart = new Map();
   let sessionId = "";
+  let menuRequests = 0;
   await page.addInitScript((user) => {
     localStorage.setItem("food_agent_access_token", "synthetic-menu-token");
     localStorage.setItem("food_agent_user", JSON.stringify(user));
@@ -38,7 +39,8 @@ test("expanded menu is organized, searchable, filterable and keeps cross-categor
       await route.fulfill({ json: USER });
       return;
     }
-    if (path === "/menu-api/" && request.method() === "GET") {
+    if (request.method() === "GET" && url.searchParams.get("subdomain") === "test" && ["/menu-api/", "/"].includes(path)) {
+      menuRequests += 1;
       expect(url.searchParams.get("subdomain")).toBe("test");
       await route.fulfill({ json: { restaurant_name: "Catalog Test Kitchen", subdomain: "test", items: MENU } });
       return;
@@ -119,5 +121,6 @@ test("expanded menu is organized, searchable, filterable and keeps cross-categor
   const biryaniCard = page.getByRole("article").filter({ hasText: "Chicken Dum Biryani" });
   await biryaniCard.getByRole("button", { name: "Add" }).click();
   expect([...cart.values()].map((item) => item.item_id)).toEqual(["catalog-001", "catalog-008"]);
+  expect(menuRequests).toBeGreaterThan(0);
   expect(unexpected).toEqual([]);
 });

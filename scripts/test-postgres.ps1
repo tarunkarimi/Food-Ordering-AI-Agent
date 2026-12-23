@@ -558,7 +558,7 @@ function Run-BrowserTests {
     $password = Get-LocalPassword
     $escapedPassword = [Uri]::EscapeDataString($password)
     $url = "postgresql+psycopg://${DatabaseUser}:${escapedPassword}@127.0.0.1:${Port}/${DatabaseName}"
-    $names = @("APP_ENV", "DATABASE_URL", "MIGRATION_DATABASE_URL", "TEST_DATABASE_URL", "TEST_DATABASE_NAME", "TEST_DATABASE_CONFIRMATION", "POSTGRES_TEST_PASSWORD", "MENU_DATABASE_URL", "MENU_MIGRATION_DATABASE_URL", "MENU_TEST_DATABASE_NAME", "MENU_TEST_DATABASE_CONFIRMATION", "MENU_SERVICE_API_KEY", "MENU_BACKEND_URL", "JWT_SECRET_KEY", "GOOGLE_API_KEY", "PORT", "FOODAI_TEST_PROVIDER", "FOODAI_SMOKE_FRONTEND_URL", "FOODAI_SMOKE_BACKEND_URL", "FOODAI_SMOKE_MENU_URL")
+    $names = @("APP_ENV", "DATABASE_URL", "MIGRATION_DATABASE_URL", "TEST_DATABASE_URL", "TEST_DATABASE_NAME", "TEST_DATABASE_CONFIRMATION", "POSTGRES_TEST_PASSWORD", "MENU_DATABASE_URL", "MENU_MIGRATION_DATABASE_URL", "MENU_TEST_DATABASE_NAME", "MENU_TEST_DATABASE_CONFIRMATION", "MENU_SERVICE_API_KEY", "MENU_BACKEND_URL", "JWT_SECRET_KEY", "GOOGLE_API_KEY", "PORT", "FOODAI_TEST_PROVIDER", "VITE_MENU_API_URL", "VITE_AI_API_URL", "VITE_RESTAURANT_SUBDOMAIN", "FOODAI_SMOKE_FRONTEND_URL", "FOODAI_SMOKE_BACKEND_URL", "FOODAI_SMOKE_MENU_URL")
     $saved = @{}
     foreach ($name in $names) { $saved[$name] = @{ Exists = Test-Path "Env:$name"; Value = [Environment]::GetEnvironmentVariable($name, "Process") } }
     $backendProcess = $null
@@ -586,6 +586,9 @@ function Run-BrowserTests {
         $env:JWT_SECRET_KEY = "local-only-synthetic-jwt-signing-key-43"
         $env:GOOGLE_API_KEY = "local-only-disabled-test-key"
         $env:FOODAI_TEST_PROVIDER = "deterministic"
+        $env:VITE_MENU_API_URL = "/menu-api"
+        $env:VITE_AI_API_URL = ""
+        $env:VITE_RESTAURANT_SUBDOMAIN = "test"
         $env:PORT = "8001"
 
         Push-Location $BackendDirectory

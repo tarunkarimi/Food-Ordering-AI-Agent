@@ -104,7 +104,7 @@ class MenuOrder(OrderBase):
         CheckConstraint(
             "status IN ('confirmed', 'preparing', 'ready_for_pickup', "
             "'assigned_to_delivery', 'delivery_accepted', 'picked_up', "
-            "'out_for_delivery', 'delivered', 'failed_delivery', 'rejected', 'cancelled')",
+            "'out_for_delivery', 'delivered', 'failed_delivery', 'rejected', 'cancelled', 'payment_pending')",
             name="ck_menu_order_status",
         ),
         CheckConstraint("subtotal >= 0", name="ck_menu_order_subtotal_nonnegative"),
@@ -123,6 +123,7 @@ class MenuOrder(OrderBase):
             name="ck_menu_order_combined_discount_lte_subtotal",
         ),
         CheckConstraint("final_total >= 0", name="ck_menu_order_final_total_nonnegative"),
+        CheckConstraint("payment_status IN ('cod_due', 'pending', 'paid', 'failed', 'refunded', 'partially_refunded')", name="ck_menu_order_payment_status"),
         {"schema": MENU_SCHEMA},
     )
 
@@ -142,6 +143,10 @@ class MenuOrder(OrderBase):
         Integer, nullable=False, default=0
     )
     final_total: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
+    payment_method: Mapped[str] = mapped_column(String(24), nullable=False, default="cash_on_delivery")
+    payment_status: Mapped[str] = mapped_column(String(24), nullable=False, default="cod_due")
+    commission_rate: Mapped[float] = mapped_column(Numeric(7, 4), nullable=False, default=0)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR")
     coupon_code: Mapped[str | None] = mapped_column(String(64))
     delivery_address_json: Mapped[str | None] = mapped_column(Text)
     delivery_partner_user_id: Mapped[str | None] = mapped_column(String(128))
@@ -262,6 +267,9 @@ def serialize_order(order: MenuOrder) -> dict[str, Any]:
         "loyalty_discount_amount": float(order.loyalty_discount_amount),
         "loyalty_points_redeemed": order.loyalty_points_redeemed,
         "final_total": float(order.final_total),
+        "payment_method": order.payment_method,
+        "payment_status": order.payment_status,
+        "currency": order.currency,
         "coupon_code": order.coupon_code,
         "substitution_preference": order.substitution_preference,
         "substitution_notes": order.substitution_notes,
@@ -380,7 +388,7 @@ class PostgresOrderRepository:
                     restaurant_name=order["restaurant_name"],
                     idempotency_key=order["idempotency_key"],
                     request_fingerprint=fingerprint,
-                    status="confirmed",
+                    status="payment_pending" if order.get("payment_method", "cash_on_delivery") == "online" else "confirmed",
                     subtotal=order["subtotal"],
                     discount_amount=order.get("discount_amount", 0),
                     loyalty_discount_amount=order.get(
@@ -390,6 +398,9 @@ class PostgresOrderRepository:
                         "loyalty_points_redeemed", 0
                     ),
                     final_total=order.get("final_total", order["subtotal"]),
+                    payment_method=order.get("payment_method", "cash_on_delivery"),
+                    payment_status="pending" if order.get("payment_method") == "online" else "cod_due",
+                    commission_rate=order.get("commission_rate", 0),
                     coupon_code=order.get("coupon_code"),
                     substitution_preference=order.get("substitution_preference", "ask_customer"),
                     substitution_notes=order.get("substitution_notes"),
@@ -475,7 +486,8 @@ class PostgresOrderRepository:
                 ).with_for_update())
                 if order is None:
                     return None
-                if order.status == "confirmed":
+                if order.status in {"confirmed", "payment_pending"}:
+                    previous_status = order.status
                     self._restore_inventory(session, order)
                     order.status = "cancelled"
                     order.cancelled_at = datetime.now(timezone.utc)
@@ -483,7 +495,7 @@ class PostgresOrderRepository:
                     session.add(
                         MenuOrderLifecycleEvent(
                             order_id=order.id,
-                            from_status="confirmed",
+                            from_status=previous_status,
                             to_status="cancelled",
                             actor_user_id=user_id,
                             actor_role="customer",

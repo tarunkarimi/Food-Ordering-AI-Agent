@@ -7,7 +7,31 @@ def test_production_configuration_accepts_tls_and_https(monkeypatch):
     monkeypatch.setattr(main, "MENU_SERVICE_API_KEY", "m" * 48)
     monkeypatch.setenv("MENU_DATABASE_URL", "postgresql+psycopg://app:secret@db.example.test/orders?sslmode=verify-full")
     monkeypatch.setenv("FRONTEND_ORIGINS", "https://shop.example.test")
+    monkeypatch.setenv("PAYMENT_PROVIDER", "razorpay")
+    monkeypatch.setenv("PAYMENT_MODE", "test")
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_test_synthetic")
+    monkeypatch.setenv("RAZORPAY_KEY_SECRET", "synthetic-sandbox-secret")
+    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "synthetic-webhook-secret")
     main.validate_runtime_configuration()
+
+
+def test_production_configuration_rejects_live_payment_credentials(monkeypatch):
+    monkeypatch.setattr(main, "APP_ENV", "production")
+    monkeypatch.setattr(main, "MENU_SERVICE_API_KEY", "m" * 48)
+    monkeypatch.setenv("MENU_DATABASE_URL", "postgresql+psycopg://app:secret@db.example.test/orders?sslmode=verify-full")
+    monkeypatch.setenv("FRONTEND_ORIGINS", "https://shop.example.test")
+    monkeypatch.setenv("PAYMENT_PROVIDER", "razorpay")
+    monkeypatch.setenv("PAYMENT_MODE", "live")
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_live_never_allowed")
+    monkeypatch.setenv("RAZORPAY_KEY_SECRET", "synthetic-secret")
+    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "synthetic-webhook-secret")
+    try:
+        main.validate_runtime_configuration()
+    except RuntimeError as error:
+        assert "sandbox" in str(error)
+        assert "never_allowed" not in str(error)
+    else:
+        raise AssertionError("live payment credentials were accepted")
 
 
 def test_production_configuration_rejects_insecure_database(monkeypatch):

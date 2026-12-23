@@ -29,6 +29,9 @@ def create_order_history(
     final_total: Decimal | float | None = None,
     coupon_code: str | None = None,
     substitution_preference: str = "ask_customer",
+    payment_method: str = "cash_on_delivery",
+    payment_status: str = "cod_due",
+    currency: str = "INR",
 ) -> OrderHistory:
     existing = db.scalar(
         select(OrderHistory).where(
@@ -47,6 +50,9 @@ def create_order_history(
         restaurant_name=restaurant_name,
         subdomain=subdomain,
         status=status,
+        payment_method=payment_method,
+        payment_status=payment_status,
+        currency=currency,
         subtotal=subtotal,
         discount_amount=discount_amount,
         loyalty_discount_amount=loyalty_discount_amount,

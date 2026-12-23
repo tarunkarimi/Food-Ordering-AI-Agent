@@ -375,7 +375,7 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     let itemSummary = "";
     if (selectedItem) {
       try {
-        const rendered = await page.locator(".order-detail-card").innerText();
+        const rendered = await page.locator(".order-detail-card").first().innerText();
         const itemLines = rendered.split(/\r?\n/).map((line) => line.trim()).filter((line) => /\d+\s*[×x]/i.test(line));
         itemSummary = `;item_expected=${String(selectedItem.title).slice(0, 100)};price_expected=${selectedUnitPrice?.toFixed(2) || "none"};matcher_expected=${expectedText};item_rendered=${itemLines.join("|").slice(0, 140) || "none"}`;
       } catch { itemSummary = ";item_rendered=unavailable"; }

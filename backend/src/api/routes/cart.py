@@ -96,6 +96,7 @@ class CartCheckoutRequest(BaseModel):
     coupon_code: str | None = Field(default=None, max_length=64)
     loyalty_points: int | None = Field(default=None, strict=True, gt=0, le=100000000)
     substitution_preference: Literal["allow", "ask_customer", "reject"] = "ask_customer"
+    payment_method: Literal["online", "cash_on_delivery"] = "cash_on_delivery"
 
 
 def _find_menu_item(items, *, item_id: str, title: str):
@@ -643,6 +644,7 @@ def checkout_authenticated_cart(
         "selection": cart_selection,
         "delivery_address": delivery_address,
         "substitution_preference": request.substitution_preference,
+        "payment_method": request.payment_method,
     }
     if coupon_code is not None:
         checkout_selection["coupon_code"] = coupon_code
@@ -672,6 +674,7 @@ def checkout_authenticated_cart(
                     "selection": cart_selection,
                     "delivery_address": delivery_address,
                     "substitution_preference": request.substitution_preference,
+                    "payment_method": request.payment_method,
                     **({"coupon_code": coupon_code} if coupon_code is not None else {}),
                     **(
                         {"loyalty_points": request.loyalty_points}
@@ -718,6 +721,7 @@ def checkout_authenticated_cart(
             "items": order_items,
             "delivery_address": delivery_address,
             "substitution_preference": request.substitution_preference,
+            "payment_method": request.payment_method,
         }
         if coupon_code is not None:
             payload["coupon_code"] = coupon_code
@@ -822,7 +826,7 @@ def checkout_authenticated_cart(
             if (
                 not isinstance(order_id, str)
                 or not order_id
-                or status != "confirmed"
+                or status != ("payment_pending" if payload.get("payment_method") == "online" else "confirmed")
                 or not _valid_price(subtotal)
             ):
                 # Leave the durable intent retryable. The same upstream
@@ -878,7 +882,7 @@ def checkout_authenticated_cart(
     order_id = result.get("order_id")
     status = result.get("status")
     subtotal = result.get("subtotal")
-    if not isinstance(order_id, str) or not order_id or status != "confirmed" or not _valid_price(subtotal):
+    if not isinstance(order_id, str) or not order_id or status != ("payment_pending" if payload.get("payment_method") == "online" else "confirmed") or not _valid_price(subtotal):
         raise HTTPException(status_code=502, detail="Ordering service returned an invalid order result.")
     discount_amount = result.get("discount_amount", 0)
     loyalty_discount_amount = result.get("loyalty_discount_amount", 0)
@@ -929,6 +933,8 @@ def checkout_authenticated_cart(
         "success": True,
         "order_id": order_id,
         "status": status,
+        "payment_method": payload.get("payment_method", "cash_on_delivery"),
+        "payment_status": result.get("payment_status", "cod_due"),
         "subtotal": float(subtotal),
         "discount_amount": float(discount_amount),
         "loyalty_discount_amount": float(loyalty_discount_amount),
@@ -966,15 +972,18 @@ def checkout_authenticated_cart(
             final_total=Decimal(str(final_total)),
             coupon_code=coupon_code,
             substitution_preference=payload.get("substitution_preference", "ask_customer"),
+            payment_method=payload.get("payment_method", "cash_on_delivery"),
+            payment_status=result.get("payment_status", "cod_due"),
+            currency=result.get("currency", "INR"),
         )
-        if coupon_code is not None:
+        if coupon_code is not None and payload.get("payment_method") != "online":
             finalize_promotion_redemption(
                 db,
                 user_id=auth.user.id,
                 idempotency_key=idempotency_key,
                 order_id=order_id,
             )
-        if loyalty_points_redeemed > 0:
+        if loyalty_points_redeemed > 0 and payload.get("payment_method") != "online":
             finalize_loyalty_redemption(
                 db,
                 user_id=auth.user.id,
@@ -986,6 +995,7 @@ def checkout_authenticated_cart(
             "selection": _cart_checkout_selection(current_cart),
             "delivery_address": delivery_address,
             "substitution_preference": request.substitution_preference,
+            "payment_method": request.payment_method,
         }
         if coupon_code is not None:
             current_checkout_selection["coupon_code"] = coupon_code
@@ -1136,6 +1146,20 @@ def cancel_authenticated_order(
                 "Order API response did not confirm cancellation"
             )
 
+        refund_result = None
+        if order.get("payment_status") in {"paid", "partially_refunded"}:
+            try:
+                refund_response = requests.post(
+                    f"{config.MENU_BACKEND_URL.rstrip('/')}/payments/refunds",
+                    json={"order_id": requested_order_id, "actor_user_id": str(auth.user.id), "amount": None, "reason": "Customer order cancellation", "idempotency_key": f"cancel-refund:{requested_order_id}"},
+                    headers=menu_service_headers(),
+                    timeout=15,
+                )
+                refund_response.raise_for_status()
+                refund_result = refund_response.json()
+            except requests.RequestException as exc:
+                raise HTTPException(status_code=503, detail="Order cancellation is recorded; refund initiation will be retried safely.") from exc
+
         if operation.status != "upstream_confirmed":
             mark_upstream_confirmed(
                 db,
@@ -1192,6 +1216,17 @@ def cancel_authenticated_order(
         ) from exc
 
     try:
+        if getattr(owned_order, "status", None) == "payment_pending":
+            checkout_operation = db.scalar(
+                select(OrderOperation).where(
+                    OrderOperation.user_id == auth.user.id,
+                    OrderOperation.order_id == requested_order_id,
+                    OrderOperation.operation_type == "checkout",
+                )
+            )
+            if checkout_operation is not None:
+                release_promotion_reservation(db, user_id=auth.user.id, idempotency_key=checkout_operation.idempotency_key)
+                release_loyalty_redemption(db, user_id=auth.user.id, idempotency_key=checkout_operation.idempotency_key)
         reconciled_order = update_order_history_status(
             db,
             user_id=auth.user.id,
@@ -1212,6 +1247,8 @@ def cancel_authenticated_order(
             "order_id": order["order_id"],
             "status": "cancelled",
         }
+        if refund_result is not None:
+            cancellation_result["refund"] = refund_result
         mark_operation_complete(db, operation, response=cancellation_result)
         log_event(logger, "cancellation.reconciliation_succeeded", operation_id=operation.id)
         return cancellation_result

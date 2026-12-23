@@ -44,11 +44,20 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
     roles.some((entry) => ["restaurant_partner", "restaurant_owner", "restaurant_manager", "restaurant_menu_editor", "restaurant_analyst"].includes(entry.role))
       ? { to: "/partner", label: "Manage restaurant", icon: Store }
       : null,
+    roles.some((entry) => ["restaurant_partner", "restaurant_owner", "restaurant_manager"].includes(entry.role))
+      ? { to: "/ops/restaurant/financials", label: "Restaurant earnings", icon: BriefcaseBusiness }
+      : null,
     roles.some((entry) => entry.role === "delivery_partner")
       ? { to: "/ops/delivery", label: "Delivery", icon: Bike }
       : null,
+    roles.some((entry) => entry.role === "delivery_partner")
+      ? { to: "/ops/delivery/financials", label: "Delivery earnings", icon: Bike }
+      : null,
     roles.some((entry) => entry.role === "administrator")
       ? { to: "/ops/admin", label: "Campaigns", icon: ShieldCheck }
+      : null,
+    roles.some((entry) => entry.role === "administrator")
+      ? { to: "/ops/admin/financials", label: "Financials", icon: ShieldCheck }
       : null,
   ].filter(Boolean);
   const navigationLinks = [...links, ...operationsLinks];

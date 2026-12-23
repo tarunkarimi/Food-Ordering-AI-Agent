@@ -21,7 +21,9 @@ from src.db.models import (
 )
 
 MONEY = Decimal("0.01")
-RESERVATION_LIFETIME = timedelta(minutes=15)
+# Online payment remains retryable for 30 minutes, so reserved discounts and
+# loyalty points must remain held for the same bounded order lifetime.
+RESERVATION_LIFETIME = timedelta(minutes=30)
 _CODE_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,63}$")
 PROMOTION_ADMIN_PERMISSION = "promotion:manage"
 

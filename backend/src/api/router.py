@@ -8,6 +8,7 @@ from src.api.routes.cart import router as cart_router
 from src.api.routes.chats import router as chat_router
 from src.api.routes.customer_engagement import router as customer_engagement_router
 from src.api.routes.orders import router as orders_router
+from src.api.routes.payments import router as payments_router
 from src.api.routes.operations import router as operations_router
 from src.api.routes.promotions import router as promotions_router
 from src.api.routes.ordering_intelligence import (
@@ -38,6 +39,12 @@ api_router.include_router(
     orders_router,
     prefix="/api/orders",
     tags=["orders"],
+)
+
+api_router.include_router(
+    payments_router,
+    prefix="/api/payments",
+    tags=["payments-and-financials"],
 )
 
 api_router.include_router(

@@ -8,6 +8,7 @@ from sqlalchemy import engine_from_config, pool
 
 from migration_config import configure_migration_context
 from order_storage import OrderBase, normalize_database_url
+import financial_storage  # noqa: F401 - register financial tables with Alembic metadata
 
 # The CLI migration path uses the menu service's ignored local .env just like
 # the application, while explicit process/secret-manager values take priority.

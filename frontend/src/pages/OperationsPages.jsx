@@ -571,3 +571,90 @@ export function DeliveryZoneAdminPage() {
     <section className="ops-section"><h2>Zones and partner assignments</h2>{loading ? <p role="status">Loading delivery zones…</p> : zones.length ? <div className="ops-order-list">{zones.map((zone) => <article className="ops-order-card" key={zone.id}><div className="ops-order-title"><div><strong>{zone.name}</strong><p>Postal codes: {(zone.postal_codes || []).join(", ") || "None"}</p></div><span className={`campaign-state${zone.is_active ? " is-active" : ""}`}>{zone.is_active ? "Active" : "Inactive"}</span></div><div className="ops-order-actions"><button className="secondary-action" type="button" onClick={() => { setEditingId(zone.id); setForm({ name: zone.name, postal_codes: (zone.postal_codes || []).join(", "), is_active: zone.is_active }); }}>Edit</button><button className="secondary-action" type="button" onClick={() => void toggle(zone)}>{zone.is_active ? "Deactivate" : "Activate"}</button></div><h3>Partner coverage</h3>{partners.length ? partners.map((partner) => { const checked = (partner.zone_ids || []).includes(zone.id); return <label key={partner.user_id} className="campaign-checkbox"><input type="checkbox" checked={checked} disabled={!zone.is_active} onChange={(event) => void assign(partner, zone.id, event.target.checked)} />Partner {partner.user_id} · {partner.status} · {partner.is_online ? "online" : "offline"}</label>; }) : <p className="ops-empty">No delivery partners are registered.</p>}</article>)}</div> : !error && <p className="ops-empty">No delivery zones exist yet.</p>}</section>
   </section>;
 }
+
+export function FinancialAdminPage() {
+  const [report, setReport] = useState({ payments: [], refunds: [], entries: [], settlements: [] });
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [orderId, setOrderId] = useState("");
+  const [refundAmount, setRefundAmount] = useState("");
+  const [refundReason, setRefundReason] = useState("Administrator adjustment");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [status, setStatus] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const query = new URLSearchParams();
+      if (fromDate) query.set("from_date", new Date(`${fromDate}T00:00:00Z`).toISOString());
+      if (toDate) query.set("to_date", new Date(`${toDate}T23:59:59Z`).toISOString());
+      if (status) query.set("status", status);
+      setReport(await requestJson(`/api/payments/admin/financials?${query}`));
+      setError("");
+    } catch (loadError) { setError(loadError.message || "Financial records are unavailable."); }
+    finally { setLoading(false); }
+  }, [fromDate, toDate, status]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  async function refund(event) {
+    event.preventDefault(); setBusy(true); setError(""); setNotice("");
+    try {
+      await requestJson("/api/payments/admin/refunds", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ order_id: orderId.trim(), amount: refundAmount || null, reason: refundReason.trim() }) });
+      setNotice("Refund request recorded. Its status will update when the provider confirms it.");
+      setOrderId(""); setRefundAmount(""); await load();
+    } catch (requestError) { setError(requestError.message || "Refund could not be requested."); }
+    finally { setBusy(false); }
+  }
+
+  async function createSettlement(recipientType, recipientId) {
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await requestJson("/api/payments/admin/settlements", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ recipient_type: recipientType, recipient_id: recipientId }) });
+      setNotice("Settlement reserved. Record the bank reference after the payout is confirmed."); await load();
+    } catch (requestError) { setError(requestError.message || "Settlement could not be created."); }
+    finally { setBusy(false); }
+  }
+
+  async function markPaid(settlementId) {
+    const reference = window.prompt("Enter the confirmed bank transaction reference:");
+    if (!reference?.trim()) return;
+    setBusy(true); setError("");
+    try {
+      await requestJson(`/api/payments/admin/settlements/${settlementId}/paid`, { method: "POST", body: JSON.stringify({ transaction_reference: reference.trim() }) });
+      setNotice("Settlement marked paid with the supplied reference."); await load();
+    } catch (requestError) { setError(requestError.message || "Settlement could not be reconciled."); }
+    finally { setBusy(false); }
+  }
+
+  return <section className="operations-page">
+    <p className="eyebrow">FINANCIAL OPERATIONS</p><h1>Payments, refunds and settlements</h1>
+    <p className="ops-copy">Provider-confirmed payment and refund status, immutable earnings entries, and administrator payout reconciliation.</p>
+    {error && <div className="page-error" role="alert">{error}</div>}{notice && <div className="checkout-info-card" role="status">{notice}</div>}
+    <section className="ops-section"><div className="ops-order-title"><h2>Payment transactions</h2><button className="secondary-action" type="button" onClick={() => void load()} disabled={loading}><RefreshCw size={15} /> Refresh</button></div>
+      <div className="campaign-form-grid"><label>From date<input type="date" value={fromDate} onChange={(event) => setFromDate(event.target.value)} /></label><label>To date<input type="date" value={toDate} onChange={(event) => setToDate(event.target.value)} /></label><label>Payment / refund / settlement status<select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All statuses</option><option value="pending">Pending</option><option value="processing">Processing</option><option value="captured">Captured</option><option value="failed">Failed</option><option value="expired">Expired</option><option value="succeeded">Succeeded refund</option><option value="paid">Paid settlement</option></select></label></div>
+      {loading ? <p role="status">Loading financial records…</p> : <div className="ops-order-list">{(report.payments || []).map((payment) => <article className="ops-order-card" key={`payment-${payment.id}`}><strong>Order {payment.order_id}</strong><p>{payment.provider} · {payment.status} · {payment.currency} {payment.amount}</p><time>{payment.created_at}</time></article>)}{!report.payments?.length && <p className="ops-empty">No payments in this date range.</p>}</div>}
+    </section>
+    <form className="campaign-form" onSubmit={refund}><h2>Request a refund</h2><div className="campaign-form-grid"><label>Order ID<input required value={orderId} onChange={(event) => setOrderId(event.target.value)} /></label><label>Amount (blank for remaining captured balance)<input inputMode="decimal" value={refundAmount} onChange={(event) => setRefundAmount(event.target.value)} /></label><label>Reason<input required minLength={3} maxLength={255} value={refundReason} onChange={(event) => setRefundReason(event.target.value)} /></label></div><button className="primary-action" type="submit" disabled={busy}>{busy ? "Submitting…" : "Request refund"}</button></form>
+    <section className="ops-section"><h2>Refund history</h2>{(report.refunds || []).length ? <div className="ops-order-list">{report.refunds.map((refund) => <article className="ops-order-card" key={`refund-${refund.id}`}><strong>Order {refund.order_id}</strong><p>{refund.currency} {refund.amount} · {refund.status} · {refund.reason}</p></article>)}</div> : <p className="ops-empty">No refunds recorded.</p>}</section>
+    <section className="ops-section"><h2>Restaurant earnings and settlement</h2>{(report.entries || []).filter((entry) => entry.recipient_type === "restaurant").length ? <div className="ops-order-list">{report.entries.filter((entry) => entry.recipient_type === "restaurant").map((entry) => <article className="ops-order-card" key={`entry-${entry.id}`}><strong>{entry.recipient_id} · Order {entry.order_id}</strong><p>{entry.type} · {entry.currency} {entry.amount}</p>{entry.settlement_id && <p>Settlement #{entry.settlement_id}</p>}</article>)}</div> : <p className="ops-empty">No restaurant earnings in this date range.</p>}</section>
+    <section className="ops-section"><h2>Settlement history</h2>{(report.settlements || []).length ? <div className="ops-order-list">{report.settlements.map((settlement) => <article className="ops-order-card" key={`settlement-${settlement.id}`}><strong>#{settlement.id} · {settlement.recipient_type} {settlement.recipient_id}</strong><p>{settlement.currency} {settlement.amount} · {settlement.status}</p>{settlement.transaction_reference && <p>Reference: {settlement.transaction_reference}</p>}{settlement.status === "pending" && <button className="secondary-action" type="button" disabled={busy} onClick={() => void markPaid(settlement.id)}>Record confirmed payout</button>}</article>)}</div> : <p className="ops-empty">No settlements recorded.</p>}</section>
+    <section className="ops-section"><h2>Reserve an available settlement</h2>{(() => { const accounts = new Map(); for (const entry of report.entries || []) if (["restaurant", "delivery_partner"].includes(entry.recipient_type) && !entry.settlement_id) accounts.set(`${entry.recipient_type}:${entry.recipient_id}`, { type: entry.recipient_type, id: entry.recipient_id }); return accounts.size ? <div className="ops-order-list">{[...accounts.values()].map((account) => <article className="ops-order-card" key={`${account.type}:${account.id}`}><strong>{account.type} {account.id}</strong><button className="secondary-action" type="button" disabled={busy} onClick={() => void createSettlement(account.type, account.id)}>Create settlement</button></article>)}</div> : <p className="ops-empty">No unsettled partner earnings are available in this date range.</p>; })()}</section>
+  </section>;
+}
+
+export function PartnerFinancialsPage() {
+  const [accounts, setAccounts] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const load = useCallback(async () => {
+    try { const data = await requestJson("/api/payments/partner/financials"); setAccounts(data.accounts || []); }
+    catch (loadError) { setError(loadError.message || "Partner financials are unavailable."); }
+    finally { setLoading(false); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  return <section className="operations-page"><p className="eyebrow">PARTNER FINANCIALS</p><h1>Earnings and settlements</h1>{error && <div className="page-error" role="alert">{error}</div>}{loading ? <p role="status">Loading partner earnings…</p> : accounts.length ? accounts.map((account) => <section className="ops-section" key={`${account.recipient_type}:${account.recipient_id}`}><h2>{account.recipient_type === "restaurant" ? "Restaurant" : "Delivery partner"} · {account.recipient_id}</h2><h3>Ledger history</h3><div className="ops-order-list">{account.entries.map((entry) => <article className="ops-order-card" key={entry.id}><strong>Order {entry.order_id}</strong><p>{entry.type} · {entry.currency} {entry.amount}</p>{entry.settlement_id && <p>Settlement #{entry.settlement_id}</p>}</article>)}{!account.entries.length && <p className="ops-empty">No earnings recorded yet.</p>}</div><h3>Settlements</h3><div className="ops-order-list">{account.settlements.map((settlement) => <article className="ops-order-card" key={settlement.id}><strong>Settlement #{settlement.id}</strong><p>{settlement.currency} {settlement.amount} · {settlement.status}</p>{settlement.transaction_reference && <p>Reference: {settlement.transaction_reference}</p>}</article>)}{!account.settlements.length && <p className="ops-empty">No settlements recorded yet.</p>}</div></section>) : null}</section>;
+}

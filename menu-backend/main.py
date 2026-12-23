@@ -15,7 +15,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,6 +30,19 @@ from order_storage import (
 )
 from delivery_address import DeliveryAddress
 from catalog_storage import PostgresCatalogRepository, get_catalog_repository
+from financial_storage import PaymentAttempt, PaymentRefund
+from payment_service import (
+    add_delivery_earning,
+    create_payment_attempt,
+    create_refund,
+    create_settlement,
+    financial_report,
+    get_payment_summary,
+    mark_settlement_paid,
+    process_webhook,
+    simulate_test_payment,
+    verify_customer_payment,
+)
 
 
 # ------------------------------------------------------------------
@@ -106,6 +119,19 @@ def validate_runtime_configuration() -> None:
         for origin in origins
     ):
         raise RuntimeError("FRONTEND_ORIGINS must contain HTTPS origins in production")
+    if (os.getenv("PAYMENT_PROVIDER", "razorpay").strip().casefold() != "razorpay"
+            or os.getenv("PAYMENT_MODE", "").strip().casefold() != "test"
+            or not os.getenv("RAZORPAY_KEY_ID", "").strip().startswith("rzp_test_")
+            or not os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+            or not os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()):
+        raise RuntimeError("Production payment configuration must use complete Razorpay sandbox credentials")
+    try:
+        commission = Decimal(os.getenv("PLATFORM_COMMISSION_RATE", "0.10"))
+        delivery_earning = Decimal(os.getenv("DELIVERY_PARTNER_EARNING_INR", "35.00"))
+    except Exception:
+        raise RuntimeError("Financial configuration values are invalid") from None
+    if not commission.is_finite() or not Decimal("0") <= commission <= Decimal("1") or not delivery_earning.is_finite() or delivery_earning < 0:
+        raise RuntimeError("Financial configuration values are outside supported ranges")
 
 
 # ------------------------------------------------------------------
@@ -536,6 +562,7 @@ class OrderRequest(BaseModel):
     pricing_adjustment: PricingAdjustment | None = None
     substitution_preference: Literal["allow", "ask_customer", "reject"] = "ask_customer"
     substitution_notes: str | None = Field(default=None, max_length=500)
+    payment_method: Literal["online", "cash_on_delivery"] = "cash_on_delivery"
 
 
 class OrderLifecycleRequest(BaseModel):
@@ -562,6 +589,41 @@ class SubstitutionDecisionRequest(BaseModel):
     user_id: str = Field(min_length=1, max_length=128)
     approved: bool
     note: str | None = Field(default=None, max_length=500)
+
+
+class PaymentStartRequest(BaseModel):
+    user_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class PaymentVerifyRequest(BaseModel):
+    user_id: str = Field(min_length=1, max_length=128)
+    provider_order_id: str = Field(min_length=1, max_length=128)
+    payment_id: str = Field(min_length=1, max_length=128)
+    signature: str = Field(min_length=32, max_length=256)
+
+
+class PaymentTestResultRequest(BaseModel):
+    user_id: str = Field(min_length=1, max_length=128)
+    success: bool
+
+
+class RefundRequest(BaseModel):
+    order_id: str = Field(min_length=1, max_length=40)
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
+    reason: str = Field(min_length=3, max_length=255)
+    actor_user_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class SettlementRequest(BaseModel):
+    recipient_type: Literal["restaurant", "delivery_partner"]
+    recipient_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class SettlementPaidRequest(BaseModel):
+    transaction_reference: str = Field(min_length=4, max_length=128)
 
 
 def _substitution_decision_replay(
@@ -1475,6 +1537,8 @@ def create_order(
             "delivery_address": order.delivery_address.model_dump(mode="json"),
             "substitution_preference": order.substitution_preference,
             "substitution_notes": order.substitution_notes,
+            "payment_method": order.payment_method,
+            "commission_rate": Decimal(os.getenv("PLATFORM_COMMISSION_RATE", "0.10")),
         })
     except IdempotencyConflict as exc:
         _log_order_event("order.idempotency_conflict", level=logging.WARNING)
@@ -1572,6 +1636,16 @@ def transition_order(
         ) from exc
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found.")
+    if request.target_status == "delivered" and request.actor_role == "delivery_partner":
+        partner_id = order.get("delivery_partner_user_id")
+        try:
+            earning = Decimal(os.getenv("DELIVERY_PARTNER_EARNING_INR", "35.00"))
+        except Exception:
+            raise HTTPException(status_code=503, detail="Delivery earning configuration is invalid.") from None
+        if not partner_id or earning <= 0:
+            raise HTTPException(status_code=503, detail="Delivery earning configuration is invalid.")
+        with repository.sessions() as session, session.begin():
+            add_delivery_earning(session, order_id=order_id, partner_user_id=partner_id, amount=earning)
     return order
 
 
@@ -1808,6 +1882,116 @@ def cancel_order(
     _log_order_event("order.cancellation_confirmed", subdomain=subdomain)
 
     return order
+
+
+@app.post("/payments/orders/{order_id}/attempts", dependencies=[Depends(require_menu_service_key)])
+def start_payment(order_id: str, request: PaymentStartRequest, repository: OrderRepository = Depends(get_order_repository)):
+    try:
+        with repository.sessions() as session:
+            return create_payment_attempt(session, order_id=order_id, customer_user_id=request.user_id, idempotency_key=request.idempotency_key)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Order was not found.") from None
+    except TimeoutError:
+        raise HTTPException(status_code=410, detail="Payment session expired. Place a new order.") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Payment cannot be started for this order.") from exc
+    except PaymentProviderError:
+        raise HTTPException(status_code=503, detail="Payment provider is temporarily unavailable.") from None
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Payment storage is temporarily unavailable.") from None
+
+
+@app.get("/payments/orders/{order_id}", dependencies=[Depends(require_menu_service_key)])
+def payment_summary(order_id: str, user_id: str = Query(..., min_length=1, max_length=128), repository: OrderRepository = Depends(get_order_repository)):
+    try:
+        with repository.sessions() as session:
+            return get_payment_summary(session, order_id=order_id, user_id=user_id)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Order was not found.") from None
+
+
+@app.post("/payments/orders/{order_id}/verify", dependencies=[Depends(require_menu_service_key)])
+def verify_payment(order_id: str, request: PaymentVerifyRequest, repository: OrderRepository = Depends(get_order_repository)):
+    try:
+        with repository.sessions() as session:
+            return verify_customer_payment(session, order_id=order_id, user_id=request.user_id, provider_order_id=request.provider_order_id, payment_id=request.payment_id, signature=request.signature)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Payment attempt was not found.") from None
+    except TimeoutError:
+        raise HTTPException(status_code=410, detail="Payment session expired.") from None
+    except PermissionError:
+        raise HTTPException(status_code=400, detail="Payment verification failed.") from None
+    except ConnectionError:
+        raise HTTPException(status_code=503, detail="Payment verification is temporarily unavailable.") from None
+    except PaymentProviderError:
+        raise HTTPException(status_code=503, detail="Payment provider is temporarily unavailable.") from None
+
+
+@app.post("/payments/orders/{order_id}/test-result", dependencies=[Depends(require_menu_service_key)])
+def test_payment_result(order_id: str, request: PaymentTestResultRequest, repository: OrderRepository = Depends(get_order_repository)):
+    try:
+        with repository.sessions() as session:
+            return simulate_test_payment(session, order_id=order_id, user_id=request.user_id, success=request.success)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Payment attempt was not found.") from None
+    except PermissionError:
+        raise HTTPException(status_code=404, detail="Payment test mode is unavailable.") from None
+
+
+@app.post("/payments/webhooks/{provider_name}")
+async def payment_webhook(provider_name: str, request: Request, x_razorpay_signature: str | None = Header(default=None), x_razorpay_event_id: str | None = Header(default=None), repository: OrderRepository = Depends(get_order_repository)):
+    raw_body = await request.body()
+    signature = x_razorpay_signature or request.headers.get("x-test-signature", "")
+    event_id = x_razorpay_event_id or request.headers.get("x-test-event-id", "")
+    try:
+        with repository.sessions() as session:
+            result = process_webhook(session, provider_name=provider_name, event_id=event_id, raw_body=raw_body, signature=signature)
+            return {"accepted": True, **result}
+    except PermissionError:
+        raise HTTPException(status_code=401, detail="Webhook signature is invalid.") from None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Webhook event is invalid.") from None
+    except PaymentProviderError:
+        raise HTTPException(status_code=503, detail="Payment provider verification is unavailable.") from None
+
+
+@app.post("/payments/refunds", dependencies=[Depends(require_menu_service_key)])
+def initiate_refund(request: RefundRequest, repository: OrderRepository = Depends(get_order_repository)):
+    try:
+        with repository.sessions() as session:
+            return create_refund(session, order_id=request.order_id, actor_user_id=request.actor_user_id, amount=request.amount, reason=request.reason, idempotency_key=request.idempotency_key)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Order was not found.") from None
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Refund amount or payment state is not eligible.") from None
+    except PaymentProviderError:
+        raise HTTPException(status_code=503, detail="Refund provider is temporarily unavailable.") from None
+
+
+@app.get("/financials", dependencies=[Depends(require_menu_service_key)])
+def financials(recipient_type: str | None = None, recipient_id: str | None = None, from_date: datetime | None = None, to_date: datetime | None = None, status: str | None = None, repository: OrderRepository = Depends(get_order_repository)):
+    with repository.sessions() as session:
+        return financial_report(session, recipient_type=recipient_type, recipient_id=recipient_id, from_date=from_date, to_date=to_date, status=status)
+
+
+@app.post("/financials/settlements", dependencies=[Depends(require_menu_service_key)])
+def new_settlement(request: SettlementRequest, repository: OrderRepository = Depends(get_order_repository)):
+    try:
+        with repository.sessions() as session:
+            return create_settlement(session, recipient_type=request.recipient_type, recipient_id=request.recipient_id, idempotency_key=request.idempotency_key)
+    except ValueError:
+        raise HTTPException(status_code=409, detail="No settleable earnings are available.") from None
+
+
+@app.post("/financials/settlements/{settlement_id}/paid", dependencies=[Depends(require_menu_service_key)])
+def settle_paid(settlement_id: int, request: SettlementPaidRequest, repository: OrderRepository = Depends(get_order_repository)):
+    try:
+        with repository.sessions() as session:
+            return mark_settlement_paid(session, settlement_id=settlement_id, transaction_reference=request.transaction_reference)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Settlement was not found.") from None
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Settlement conflicts with its recorded status.") from None
 
 
 # ------------------------------------------------------------------

@@ -318,7 +318,8 @@ test("independent routes share navigation, cart, checkout, orders, preferences, 
 
   await page.getByRole("button", { name: "Continue to checkout" }).click();
   await expect(page).toHaveURL(/\/checkout$/);
-  await expect(page.getByText("No online payment is collected here")).toBeVisible();
+  await expect(page.getByLabel("Cash on delivery")).toBeVisible();
+  await expect(page.getByLabel("Secure online payment")).toBeVisible();
   await expect(page.locator(".loyalty-balance")).toContainText("40");
   await page.getByLabel("Points to redeem").fill("10");
   await page.getByRole("button", { name: "Preview points" }).click();

@@ -24,6 +24,8 @@ import {
 import {
   CampaignAdminPage,
   DeliveryZoneAdminPage,
+  FinancialAdminPage,
+  PartnerFinancialsPage,
   DeliveryOperationsPage,
   RestaurantOperationsPage,
 } from "./pages/OperationsPages";
@@ -254,8 +256,11 @@ function resolveRoute(path) {
     catch { return { page: "not-found" }; }
   }
   if (normalized === "/ops/restaurant") return { page: "restaurant-operations" };
+  if (normalized === "/ops/restaurant/financials") return { page: "partner-financials" };
   if (normalized === "/ops/delivery") return { page: "delivery-operations" };
+  if (normalized === "/ops/delivery/financials") return { page: "partner-financials" };
   if (normalized === "/ops/admin") return { page: "campaign-admin" };
+  if (normalized === "/ops/admin/financials") return { page: "financial-admin" };
   if (normalized === "/ops/admin/delivery-zones") return { page: "delivery-zone-admin" };
   if (normalized === "/partner") return { page: "restaurant-management" };
   if (normalized === "/restaurants") return { page: "restaurants" };
@@ -454,6 +459,9 @@ function App({ authenticatedUser, onSignOut }) {
   const [placingOrder, setPlacingOrder] =
     useState(false);
   const [checkoutError, setCheckoutError] = useState("");
+  const [paymentDetails, setPaymentDetails] = useState(null);
+  const [paymentBusy, setPaymentBusy] = useState(false);
+  const [paymentMessage, setPaymentMessage] = useState("");
 
   const [sessionId] = useState(() => {
     const existingSession =
@@ -744,6 +752,29 @@ function App({ authenticatedUser, onSignOut }) {
     : order && order.order_id === route.orderId && Array.isArray(order.items) ? order : null;
   const detailOrderError = detailOrderResult && detailOrderResult.orderId === route.orderId ? detailOrderResult.error : "";
   const detailOrderLoading = route.page === "order-detail" && !detailOrder && !detailOrderError;
+
+  useEffect(() => {
+    if (route.page !== "order-detail" || !route.orderId || detailOrder?.payment_method !== "online") {
+      setPaymentDetails(null);
+      return undefined;
+    }
+    let active = true;
+    apiRequest(`/api/payments/orders/${encodeURIComponent(route.orderId)}`)
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error("Payment status is unavailable.");
+        if (active) {
+          setPaymentDetails(data);
+          if (data.order_status) {
+            setDetailOrderResult((previous) => previous?.orderId === route.orderId && previous.order
+              ? { ...previous, order: { ...previous.order, status: data.order_status, payment_status: data.payment_status } }
+              : previous);
+          }
+        }
+      })
+      .catch(() => { if (active) setPaymentMessage("Payment status is temporarily unavailable."); });
+    return () => { active = false; };
+  }, [route.page, route.orderId, detailOrder?.payment_method]);
 
   const refreshOrderDetail = useCallback(async () => {
     if (route.page !== "order-detail" || !route.orderId) return;
@@ -1317,7 +1348,7 @@ function App({ authenticatedUser, onSignOut }) {
   }
 
 
-  async function placeOrder(deliveryAddress) {
+  async function placeOrder(deliveryAddress, paymentMethod = "cash_on_delivery") {
     if (
       cartForActiveRestaurant.length === 0 ||
       placingOrder ||
@@ -1357,6 +1388,7 @@ function App({ authenticatedUser, onSignOut }) {
           }))
           .sort((left, right) => String(left.itemKey).localeCompare(String(right.itemKey))),
       };
+      checkoutFingerprint.paymentMethod = paymentMethod;
       if (appliedCoupon) checkoutFingerprint.couponCode = appliedCoupon;
       if (appliedLoyaltyPoints > 0) checkoutFingerprint.loyaltyPoints = appliedLoyaltyPoints;
       const cartFingerprint = JSON.stringify(checkoutFingerprint);
@@ -1391,6 +1423,7 @@ function App({ authenticatedUser, onSignOut }) {
 
       const checkoutBody = {
         confirm: true,
+        payment_method: paymentMethod,
         delivery_address: Object.fromEntries(
           Object.entries(deliveryAddress).filter(([key]) => key !== "substitution_preference")
         ),
@@ -1434,7 +1467,7 @@ function App({ authenticatedUser, onSignOut }) {
         data.success !== true ||
         typeof data.order_id !== "string" ||
         !data.order_id.trim() ||
-        data.status !== "confirmed" ||
+        data.status !== (paymentMethod === "online" ? "payment_pending" : "confirmed") ||
         typeof data.subtotal !== "number" ||
         !Number.isFinite(data.subtotal) ||
         data.subtotal < 0
@@ -1452,6 +1485,21 @@ function App({ authenticatedUser, onSignOut }) {
         ...data,
         order_id: data.order_id.trim(),
       };
+      if (paymentMethod === "online") {
+        setPaymentDetails(null);
+        setPaymentMessage("");
+        try {
+          const paymentResponse = await apiRequest(`/api/payments/orders/${encodeURIComponent(confirmedOrder.order_id)}/attempts`, {
+            method: "POST",
+            headers: { "Idempotency-Key": checkoutIntent.idempotencyKey },
+          });
+          const paymentAttempt = await paymentResponse.json().catch(() => ({}));
+          if (!paymentResponse.ok) throw new Error(paymentAttempt.detail || "Payment setup is unavailable.");
+          setPaymentDetails(paymentAttempt);
+        } catch (paymentError) {
+          setPaymentMessage(paymentError.message || "Payment setup is unavailable. Retry from order details.");
+        }
+      }
       const reconciledCheckout = clearCheckoutState();
       setDeliveryAddressRequest(reconciledCheckout.request);
       setDeliveryOrderReview(reconciledCheckout.review);
@@ -1475,7 +1523,9 @@ function App({ authenticatedUser, onSignOut }) {
         ...previous,
         {
           role: "assistant",
-          content: `Your order ${confirmedOrder.order_id} has been confirmed! \u{1F389} Your total is \u20B9${Number(confirmedOrder.final_total ?? confirmedOrder.subtotal).toFixed(2)}.`,
+          content: paymentMethod === "online"
+            ? `Your order ${confirmedOrder.order_id} is saved and waiting for verified payment. Your total is ₹${Number(confirmedOrder.final_total ?? confirmedOrder.subtotal).toFixed(2)}.`
+            : `Your order ${confirmedOrder.order_id} has been confirmed! 🎉 Your total is ₹${Number(confirmedOrder.final_total ?? confirmedOrder.subtotal).toFixed(2)}.`,
         },
       ]);
       navigate(`/orders/${encodeURIComponent(confirmedOrder.order_id)}`);
@@ -1488,6 +1538,63 @@ function App({ authenticatedUser, onSignOut }) {
       setPlacingOrder(false);
     }
 
+  }
+
+  async function startOrderPayment(orderId) {
+    setPaymentBusy(true);
+    setPaymentMessage("");
+    try {
+      const current = paymentDetails;
+      const openRazorpay = async (attempt) => {
+        const RazorpayConstructor = window.Razorpay || await new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = "https://checkout.razorpay.com/v1/checkout.js";
+          script.onload = () => resolve(window.Razorpay);
+          script.onerror = () => reject(new Error("Payment checkout could not be loaded."));
+          document.body.appendChild(script);
+        });
+        const checkout = new RazorpayConstructor({ key: attempt.public_key, order_id: attempt.provider_order_id, amount: Math.round(Number(attempt.amount) * 100), currency: attempt.currency, name: "Food Ordering", handler: async (result) => {
+          try {
+            const verifyResponse = await apiRequest(`/api/payments/orders/${encodeURIComponent(orderId)}/verify`, { method: "POST", body: JSON.stringify({ provider_order_id: result.razorpay_order_id, payment_id: result.razorpay_payment_id, signature: result.razorpay_signature }) });
+            const verified = await verifyResponse.json().catch(() => ({}));
+            if (!verifyResponse.ok) throw new Error(verified.detail || "Payment is awaiting server verification.");
+            setPaymentDetails(verified);
+            await refreshOrderDetail();
+          } catch (verifyError) { setPaymentMessage(verifyError.message || "Payment is awaiting server verification."); }
+        } });
+        checkout.open();
+      };
+      if (!current?.provider_order_id) {
+        const attemptResponse = await apiRequest(`/api/payments/orders/${encodeURIComponent(orderId)}/attempts`, {
+          method: "POST",
+          headers: { "Idempotency-Key": crypto.randomUUID() },
+        });
+        const attempt = await attemptResponse.json().catch(() => ({}));
+        if (!attemptResponse.ok) throw new Error(attempt.detail || "Payment could not be started.");
+        setPaymentDetails(attempt);
+        if (attempt.provider === "test") return;
+        if (attempt.provider === "razorpay") await openRazorpay(attempt);
+        return;
+      }
+      if (current.provider === "razorpay") await openRazorpay(current);
+    } catch (error) {
+      setPaymentMessage(error.message || "Payment could not be started.");
+    } finally {
+      setPaymentBusy(false);
+    }
+  }
+
+  async function completeSandboxPayment(orderId, success) {
+    setPaymentBusy(true);
+    setPaymentMessage("");
+    try {
+      const response = await apiRequest(`/api/payments/orders/${encodeURIComponent(orderId)}/test-result`, { method: "POST", body: JSON.stringify({ success }) });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || "Payment could not be verified.");
+      setPaymentDetails(result);
+      await refreshOrderDetail();
+    } catch (error) { setPaymentMessage(error.message || "Payment could not be verified."); }
+    finally { setPaymentBusy(false); }
   }
 
   const requestPricingPreview = useCallback(async ({
@@ -1755,7 +1862,7 @@ function App({ authenticatedUser, onSignOut }) {
       pageContent = <OrdersPage navigate={navigate} onReorder={(orderId) => { void sendMessage(null, `Reorder order ${orderId}`); navigate("/assistant"); }} onCancel={cancelOrder} cancellingId={cancellingOrderId} actionError={orderActionError} />;
       break;
     case "order-detail":
-      pageContent = <OrderConfirmationPage order={detailOrder} loading={detailOrderLoading} error={detailOrderError} navigate={navigate} onCancel={cancelOrder} cancelling={cancellingOrderId === route.orderId} actionError={orderActionError} deliveryTracking={deliveryTracking} trackingLoading={trackingLoading} trackingError={trackingError} onRefreshTracking={refreshDeliveryTracking} onOrderRefresh={refreshOrderDetail} />;
+      pageContent = <OrderConfirmationPage order={detailOrder} loading={detailOrderLoading} error={detailOrderError} navigate={navigate} onCancel={cancelOrder} cancelling={cancellingOrderId === route.orderId} actionError={orderActionError} deliveryTracking={deliveryTracking} trackingLoading={trackingLoading} trackingError={trackingError} onRefreshTracking={refreshDeliveryTracking} onOrderRefresh={refreshOrderDetail} payment={paymentDetails} paymentLoading={paymentBusy} paymentError={paymentMessage} onStartPayment={() => startOrderPayment(route.orderId)} onTestPayment={(success) => completeSandboxPayment(route.orderId, success)} />;
       break;
     case "assistant":
       pageContent = <AssistantPage restaurant={restaurant} messages={messages} input={input} setInput={setInput} sending={sending} onSend={sendMessage} deliveryAddressRequest={deliveryAddressRequest} deliveryAddressDraft={deliveryAddressDraft} deliveryAddressError={deliveryAddressError} onSaveDeliveryAddress={saveChatDeliveryAddress} deliveryOrderReview={deliveryOrderReview} onEditDeliveryAddress={() => { setDeliveryAddressRequest({ missing_fields: [] }); setDeliveryAddressDraft(deliveryOrderReview?.delivery_address || {}); setDeliveryOrderReview(null); }} onConfirmDeliveryOrder={() => void sendMessage(null, "yes")} onCancelCheckout={() => void cancelChatCheckout()} />;
@@ -1774,6 +1881,12 @@ function App({ authenticatedUser, onSignOut }) {
       break;
     case "delivery-zone-admin":
       pageContent = <DeliveryZoneAdminPage />;
+      break;
+    case "financial-admin":
+      pageContent = <FinancialAdminPage />;
+      break;
+    case "partner-financials":
+      pageContent = <PartnerFinancialsPage />;
       break;
     case "restaurant-management":
       pageContent = <RestaurantManagementPage />;

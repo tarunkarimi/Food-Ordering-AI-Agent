@@ -48,6 +48,20 @@ services:
         sync: false
       - key: MENU_SERVICE_API_KEY
         sync: false
+      - key: PAYMENT_PROVIDER
+        value: razorpay
+      - key: PAYMENT_MODE
+        value: test
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: PLATFORM_COMMISSION_RATE
+        value: "0.10"
+      - key: DELIVERY_PARTNER_EARNING_INR
+        value: "35.00"
       - key: FRONTEND_ORIGINS
         fromService:
           type: web

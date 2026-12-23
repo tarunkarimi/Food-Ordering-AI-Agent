@@ -50,6 +50,12 @@ class OrderHistory(Base):
         nullable=False,
     )
 
+    payment_method: Mapped[str] = mapped_column(String(24), nullable=False, default="cash_on_delivery", server_default="cash_on_delivery")
+
+    payment_status: Mapped[str] = mapped_column(String(24), nullable=False, default="cod_due", server_default="cod_due")
+
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR", server_default="INR")
+
     subtotal: Mapped[float] = mapped_column(
         Numeric(12, 2),
         nullable=False,

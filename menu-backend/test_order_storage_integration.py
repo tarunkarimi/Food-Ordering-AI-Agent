@@ -6,6 +6,7 @@ it against a local or application database.
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 import ipaddress
 import os
@@ -28,6 +29,7 @@ from order_storage import (
     PostgresOrderRepository,
     request_fingerprint,
 )
+from financial_storage import FinancialLedgerEntry, FinancialSettlement, FinancialSettlementItem, PaymentAttempt, PaymentRefund, PaymentWebhookEvent
 
 
 @pytest.fixture
@@ -75,6 +77,15 @@ def order_context():
     repository = PostgresOrderRepository()
     yield repository, user_id
     with repository.sessions() as session, session.begin():
+        order_ids = select(MenuOrder.id).where(MenuOrder.user_id == user_id)
+        attempt_ids = select(PaymentAttempt.id).where(PaymentAttempt.order_id.in_(order_ids))
+        session.execute(delete(FinancialSettlementItem).where(FinancialSettlementItem.ledger_entry_id.in_(select(FinancialLedgerEntry.id).where(FinancialLedgerEntry.order_id.in_(order_ids)))))
+        session.execute(FinancialLedgerEntry.__table__.update().where(FinancialLedgerEntry.order_id.in_(order_ids)).values(settlement_id=None))
+        session.execute(delete(FinancialSettlement).where(FinancialSettlement.idempotency_key.like(f"test-settlement:{user_id}:%")))
+        session.execute(delete(FinancialLedgerEntry).where(FinancialLedgerEntry.order_id.in_(order_ids)))
+        session.execute(delete(PaymentRefund).where(PaymentRefund.order_id.in_(order_ids)))
+        session.execute(delete(PaymentWebhookEvent).where(PaymentWebhookEvent.provider_event_id.like(f"test-event:{user_id}:%")))
+        session.execute(delete(PaymentAttempt).where(PaymentAttempt.id.in_(attempt_ids)))
         session.execute(delete(MenuOrder).where(MenuOrder.user_id == user_id))
     repository.engine.dispose()
 
@@ -104,6 +115,150 @@ def payload(user_id: str, *, quantity: int = 2, subdomain: str = "test"):
         "idempotency_key": "phase21-key-" + user_id[-12:],
         "request_fingerprint": request_fingerprint(request),
     }
+
+
+def online_payload(user_id: str):
+    request = payload(user_id)
+    request["payment_method"] = "online"
+    request["request_fingerprint"] = request_fingerprint({key: value for key, value in request.items() if key not in {"idempotency_key", "request_fingerprint"}})
+    return request
+
+
+def test_online_payment_capture_webhook_replay_refund_and_settlement(order_context, monkeypatch):
+    from payment_provider import TestPaymentProvider
+    from payment_service import add_delivery_earning, create_payment_attempt, create_refund, create_settlement, financial_report, mark_settlement_paid, process_webhook, simulate_test_payment
+
+    repository, user_id = order_context
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("PAYMENT_PROVIDER", "test")
+    order, _ = repository.create_order(online_payload(user_id))
+    with repository.sessions() as session:
+        attempt = create_payment_attempt(session, order_id=order["order_id"], customer_user_id=user_id, idempotency_key=f"test-attempt:{user_id}")
+        replay = create_payment_attempt(session, order_id=order["order_id"], customer_user_id=user_id, idempotency_key=f"test-attempt:{user_id}")
+        assert replay["provider_order_id"] == attempt["provider_order_id"]
+        captured = simulate_test_payment(session, order_id=order["order_id"], user_id=user_id, success=True)
+        assert captured["payment_status"] == "paid"
+        assert repository.get_order(order["order_id"], user_id=user_id, subdomain="test")["status"] == "confirmed"
+        session.commit()
+
+        provider = TestPaymentProvider()
+        refund = create_refund(session, order_id=order["order_id"], actor_user_id=user_id, amount=Decimal("5.00"), reason="Test partial refund", idempotency_key=f"test-refund:{user_id}")
+        replayed_refund = create_refund(session, order_id=order["order_id"], actor_user_id=user_id, amount=Decimal("5.00"), reason="Test partial refund", idempotency_key=f"test-refund:{user_id}")
+        assert replayed_refund["refund_id"] == refund["refund_id"]
+        refund_provider_id = "test_refund_" + __import__("hashlib").sha256(("test-refund:" + user_id).encode()).hexdigest()[:24]
+        event = {"event": "refund.processed", "payload": {"refund": {"entity": {"id": refund_provider_id, "amount": 500, "currency": "INR", "status": "processed"}}}}
+        body = json.dumps(event, separators=(",", ":")).encode()
+        signature = provider.webhook_signature(body)
+        event_id = f"test-event:{user_id}:refund"
+        first = process_webhook(session, provider_name="test", event_id=event_id, raw_body=body, signature=signature)
+        duplicate = process_webhook(session, provider_name="test", event_id=event_id, raw_body=body, signature=signature)
+        assert first["duplicate"] is False
+        assert duplicate["duplicate"] is True
+        with pytest.raises(PermissionError, match="invalid_webhook_signature"):
+            process_webhook(session, provider_name="test", event_id=f"test-event:{user_id}:invalid", raw_body=body, signature="invalid")
+        assert refund["status"] == "pending"
+        assert session.scalar(select(PaymentRefund).where(PaymentRefund.idempotency_key == f"test-refund:{user_id}")).status == "succeeded"
+        session.commit()
+        captured_attempt = session.scalar(select(PaymentAttempt).where(PaymentAttempt.order_id == order["order_id"]))
+        late_failure = {"event": "payment.failed", "payload": {"payment": {"entity": {"order_id": captured_attempt.provider_order_id, "id": captured_attempt.provider_payment_id, "status": "failed"}}}}
+        failed_body = json.dumps(late_failure, separators=(",", ":")).encode()
+        stale = process_webhook(session, provider_name="test", event_id=f"test-event:{user_id}:late-failure", raw_body=failed_body, signature=provider.webhook_signature(failed_body))
+        assert stale["status"] == "stale"
+        assert stale["payment_status"] == "partially_refunded"
+        session.commit()
+        add_delivery_earning(session, order_id=order["order_id"], partner_user_id=f"partner:{user_id}", amount=Decimal("35.00"))
+        add_delivery_earning(session, order_id=order["order_id"], partner_user_id=f"partner:{user_id}", amount=Decimal("35.00"))
+        session.commit()
+        assert session.scalar(select(FinancialLedgerEntry.id).where(FinancialLedgerEntry.idempotency_key == f"delivery:{order['order_id']}")) is not None
+        with pytest.raises(ValueError, match="refund_amount_exceeds_remaining"):
+            create_refund(session, order_id=order["order_id"], actor_user_id=user_id, amount=Decimal("1000.00"), reason="Excess test refund", idempotency_key=f"test-over-refund:{user_id}")
+        report = financial_report(session, recipient_type="restaurant", recipient_id="test")
+        assert sum((Decimal(row["amount"]) for row in report["entries"]), Decimal("0")) > 0
+        session.commit()
+        settlement = create_settlement(session, recipient_type="restaurant", recipient_id="test", idempotency_key=f"test-settlement:{user_id}:restaurant")
+        assert Decimal(settlement["amount"]) > 0
+        paid = mark_settlement_paid(session, settlement_id=settlement["settlement_id"], transaction_reference=f"test-bank-ref:{user_id}")
+        assert paid["status"] == "paid"
+
+
+def test_payment_failure_retry_and_expiry_are_durable(order_context, monkeypatch):
+    from payment_service import create_payment_attempt, get_payment_summary, simulate_test_payment
+
+    repository, user_id = order_context
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("PAYMENT_PROVIDER", "test")
+    order, _ = repository.create_order(online_payload(user_id))
+    with repository.sessions() as session:
+        first = create_payment_attempt(session, order_id=order["order_id"], customer_user_id=user_id, idempotency_key=f"failed-attempt:{user_id}:one")
+        parallel_request = create_payment_attempt(session, order_id=order["order_id"], customer_user_id=user_id, idempotency_key=f"failed-attempt:{user_id}:parallel")
+        assert parallel_request["provider_order_id"] == first["provider_order_id"]
+        assert parallel_request["attempt_id"] == first["attempt_id"]
+        failed = simulate_test_payment(session, order_id=order["order_id"], user_id=user_id, success=False)
+        assert failed["payment_status"] == "failed"
+        session.commit()
+        retry = create_payment_attempt(session, order_id=order["order_id"], customer_user_id=user_id, idempotency_key=f"failed-attempt:{user_id}:two")
+        assert retry["status"] == "pending"
+        session.commit()
+        attempt = session.scalar(select(PaymentAttempt).where(PaymentAttempt.provider_order_id == retry["provider_order_id"]))
+        attempt.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+        summary = get_payment_summary(session, order_id=order["order_id"], user_id=user_id)
+        assert summary["attempts"][0]["status"] == "expired"
+        session.commit()
+        order_row = session.scalar(select(MenuOrder).where(MenuOrder.id == order["order_id"]))
+        order_row.created_at = datetime.now(timezone.utc) - timedelta(minutes=31)
+        session.commit()
+        expired_order = get_payment_summary(session, order_id=order["order_id"], user_id=user_id)
+        assert expired_order["order_status"] == "cancelled"
+        assert expired_order["payment_status"] == "failed"
+
+
+def test_financial_report_scopes_payment_records_and_filters_status(order_context, monkeypatch):
+    from payment_service import create_payment_attempt, financial_report
+
+    repository, user_id = order_context
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("PAYMENT_PROVIDER", "test")
+    owned, _ = repository.create_order(online_payload(user_id))
+    other_payload = online_payload(user_id)
+    other_payload["subdomain"] = f"other-{user_id[-8:]}"
+    other_payload["idempotency_key"] += "-other"
+    request = {key: value for key, value in other_payload.items() if key not in {"idempotency_key", "request_fingerprint"}}
+    other_payload["request_fingerprint"] = request_fingerprint(request)
+    other, _ = repository.create_order(other_payload)
+    with repository.sessions() as session:
+        create_payment_attempt(session, order_id=owned["order_id"], customer_user_id=user_id, idempotency_key=f"scope:{user_id}:owned")
+        create_payment_attempt(session, order_id=other["order_id"], customer_user_id=user_id, idempotency_key=f"scope:{user_id}:other")
+        report = financial_report(session, recipient_type="restaurant", recipient_id="test", status="pending")
+        assert [payment["order_id"] for payment in report["payments"]] == [owned["order_id"]]
+
+
+def test_concurrent_payment_and_refund_requests_are_idempotent(order_context, monkeypatch):
+    from payment_service import create_payment_attempt, create_refund, simulate_test_payment
+
+    repository, user_id = order_context
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("PAYMENT_PROVIDER", "test")
+    order, _ = repository.create_order(online_payload(user_id))
+
+    def start(key):
+        with repository.sessions() as session:
+            return create_payment_attempt(session, order_id=order["order_id"], customer_user_id=user_id, idempotency_key=key)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        attempts = list(pool.map(start, [f"parallel:{user_id}:a", f"parallel:{user_id}:b", f"parallel:{user_id}:c", f"parallel:{user_id}:d"]))
+    assert len({attempt["attempt_id"] for attempt in attempts}) == 1
+
+    with repository.sessions() as session:
+        assert simulate_test_payment(session, order_id=order["order_id"], user_id=user_id, success=True)["payment_status"] == "paid"
+
+    def refund():
+        with repository.sessions() as session:
+            return create_refund(session, order_id=order["order_id"], actor_user_id=user_id, amount=Decimal("1.00"), reason="Concurrent idempotency test", idempotency_key=f"parallel-refund:{user_id}")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        refunds = list(pool.map(lambda _: refund(), range(4)))
+    assert len({item["refund_id"] for item in refunds}) == 1
 
 
 def test_restaurant_discovery_reads_and_paginates_postgres_catalog(order_context):

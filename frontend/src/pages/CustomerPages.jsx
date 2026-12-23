@@ -2530,6 +2530,7 @@ export function CheckoutPage({
     }
   });
   const [fieldErrors, setFieldErrors] = useState({});
+  const [paymentMethod, setPaymentMethod] = useState("cash_on_delivery");
   const [substitutionPreference, setSubstitutionPreference] =
     useState("ask_customer");
   const fields = [
@@ -2595,7 +2596,7 @@ export function CheckoutPage({
     onPlaceOrder({
       ...normalized,
       substitution_preference: substitutionPreference,
-    });
+    }, paymentMethod);
   }
   return (
     <section className="checkout-page">
@@ -2613,11 +2614,13 @@ export function CheckoutPage({
             <div className="checkout-info-card">
               <CreditCard size={18} />
               <div>
-                <strong>No online payment is collected here</strong>
-                <p>
-                  Payment and any additional charges are handled according to
-                  the restaurant’s checkout process.
-                </p>
+                <strong>Choose how to pay</strong>
+                <label className="checkout-payment-choice">
+                  <input type="radio" name="payment-method" value="cash_on_delivery" checked={paymentMethod === "cash_on_delivery"} onChange={() => setPaymentMethod("cash_on_delivery")} /> Cash on delivery
+                </label>
+                <label className="checkout-payment-choice">
+                  <input type="radio" name="payment-method" value="online" checked={paymentMethod === "online"} onChange={() => setPaymentMethod("online")} /> Secure online payment
+                </label>
               </div>
             </div>
             <h2>Delivery details</h2>
@@ -3114,6 +3117,11 @@ export function OrderConfirmationPage({
   trackingError = "",
   onRefreshTracking,
   onOrderRefresh,
+  payment = null,
+  paymentLoading = false,
+  paymentError = "",
+  onStartPayment,
+  onTestPayment,
 }) {
   if (loading)
     return (
@@ -3170,6 +3178,23 @@ export function OrderConfirmationPage({
         <div className="page-error" role="alert">
           {actionError}
         </div>
+      )}
+      {order.payment_method === "online" && (
+        <section className="order-detail-card" aria-label="Payment status">
+          <p className="eyebrow">PAYMENT</p>
+          <h2>{String(payment?.payment_status || order.payment_status || "pending").replaceAll("_", " ")}</h2>
+          {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
+          {payment?.attempts?.length > 0 && <div aria-label="Payment attempt history">{payment.attempts.map((attempt) => <p key={attempt.id}>Attempt {attempt.id}: {attempt.status} · {attempt.amount} {payment.currency}</p>)}</div>}
+          {payment?.refunds?.length > 0 && <div aria-label="Refund status"><h3>Refund history</h3>{payment.refunds.map((refund) => <p key={refund.id}>Refund {refund.id}: {refund.status} · {refund.amount} {refund.currency}</p>)}</div>}
+          {order.status === "payment_pending" && payment?.payment_status !== "paid" && payment?.provider !== "test" && (
+            <button className="primary-action" type="button" onClick={onStartPayment} disabled={paymentLoading}>
+              {paymentLoading ? "Preparing payment…" : payment?.attempts?.length ? "Retry payment" : "Pay securely"}
+            </button>
+          )}
+          {payment?.provider === "test" && order.status === "payment_pending" && payment?.payment_status !== "paid" && (
+            <button className="secondary-action" type="button" onClick={() => onTestPayment?.(true)} disabled={paymentLoading}>Complete sandbox payment</button>
+          )}
+        </section>
       )}
       {deliveryActive && (
         <section

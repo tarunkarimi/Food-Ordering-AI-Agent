@@ -289,8 +289,8 @@ test("real browser cart, checkout, idempotency, history, cancellation, and exact
     orderId = (await page.locator(".order-detail-card .order-card-top strong").first().innerText()).trim();
     expect(orderId).toBeTruthy();
     await expect(page.locator(".order-status-badge")).toContainText("confirmed");
-    await expect(page.locator(".order-detail-card")).toContainText(selectedItem.title);
-    await expect(page.locator(".order-detail-card")).toContainText(selectedUnitPrice.toFixed(2));
+    await expect(page.locator(".order-detail-card").first()).toContainText(selectedItem.title);
+    await expect(page.locator(".order-detail-card").first()).toContainText(selectedUnitPrice.toFixed(2));
     await expect(page.locator(".order-delivery-address")).toContainText(deliveryAddress.recipient_name);
     await expect(page.locator(".order-delivery-address")).toContainText(deliveryAddress.delivery_instructions);
 

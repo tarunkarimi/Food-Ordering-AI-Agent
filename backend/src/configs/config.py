@@ -48,6 +48,7 @@ class Config(BaseSettings):
     TWILIO_ACCOUNT_SID: str | None = None
     TWILIO_AUTH_TOKEN: str | None = None
     TWILIO_FROM_NUMBER: str | None = None
+    NOTIFICATION_EXTERNAL_DELIVERY_ENABLED: bool = False
 
     # Comma-separated frontend origins.
     FRONTEND_ORIGINS: str = "http://localhost:5173"

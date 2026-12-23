@@ -17,6 +17,7 @@ from src.db.models import OrderHistory
 from src.db.models.order_operation import OrderOperation
 from src.services.promotions import finalize_loyalty_redemption, finalize_promotion_redemption, release_loyalty_redemption, release_promotion_reservation
 from src.services.menu_backend import menu_service_headers
+from src.services.notifications import queue_order_notification
 from src.services.operations import OperationsError, active_roles_for_user, has_role, promotion_admin_principal
 
 router = APIRouter()
@@ -78,6 +79,7 @@ def _menu(method: str, path: str, *, json_body: dict[str, Any] | None = None, he
 def _reconcile_history(db: Session, order_id: str, result: dict[str, Any]) -> None:
     payment_status = result.get("payment_status")
     row = db.query(OrderHistory).filter_by(order_id=order_id).first()
+    previous_payment_status = row.payment_status if row else None
     if row and payment_status in {"cod_due", "pending", "paid", "failed", "refunded", "partially_refunded"}:
         row.payment_status = payment_status
     if payment_status == "paid":
@@ -96,7 +98,6 @@ def _reconcile_history(db: Session, order_id: str, result: dict[str, Any]) -> No
                 finalize_promotion_redemption(db, user_id=operation.user_id, idempotency_key=operation.idempotency_key, order_id=order_id)
             if adjustment.get("loyalty_points_redeemed", 0):
                 finalize_loyalty_redemption(db, user_id=operation.user_id, idempotency_key=operation.idempotency_key, order_id=order_id)
-            db.commit()
     elif result.get("order_status") == "cancelled":
         if row:
             row.payment_status = "failed"
@@ -106,6 +107,17 @@ def _reconcile_history(db: Session, order_id: str, result: dict[str, Any]) -> No
         if operation is not None:
             release_promotion_reservation(db, user_id=operation.user_id, idempotency_key=operation.idempotency_key)
             release_loyalty_redemption(db, user_id=operation.user_id, idempotency_key=operation.idempotency_key)
+    if row and payment_status == "paid" and previous_payment_status != "paid":
+        queue_order_notification(db, user_id=row.user_id, order_id=order_id, event_type="payment_succeeded", event_key=f"payment:{order_id}:paid")
+    elif row and payment_status == "failed" and previous_payment_status != "failed":
+        queue_order_notification(db, user_id=row.user_id, order_id=order_id, event_type="payment_failed", event_key=f"payment:{order_id}:failed:{len(result.get('attempts') or [])}")
+    if row:
+        for refund in result.get("refunds") or []:
+            refund_status = refund.get("status")
+            event_type = {"pending": "refund_initiated", "processing": "refund_initiated", "succeeded": "refund_completed", "failed": "refund_failed"}.get(refund_status)
+            if event_type:
+                queue_order_notification(db, user_id=row.user_id, order_id=order_id, event_type=event_type,
+                                         event_key=f"refund:{refund.get('id')}:{refund_status}")
         db.commit()
 
 
@@ -172,7 +184,14 @@ def refund_order(request: RefundRequest, idempotency_key: str | None = Header(de
     if not idempotency_key or not 8 <= len(idempotency_key) <= 128:
         raise HTTPException(status_code=400, detail="A valid refund idempotency key is required.")
     body = {**request.model_dump(), "actor_user_id": str(auth.user.id), "idempotency_key": idempotency_key}
-    return _menu("POST", "/payments/refunds", json_body=body)
+    result = _menu("POST", "/payments/refunds", json_body=body)
+    order = db.query(OrderHistory).filter_by(order_id=request.order_id).first()
+    if order is not None:
+        status_event = "refund_completed" if result.get("status") == "succeeded" else "refund_initiated"
+        queue_order_notification(db, user_id=order.user_id, order_id=order.order_id, event_type=status_event,
+                                 event_key=f"refund:{result.get('refund_id')}:{result.get('status')}")
+        db.commit()
+    return result
 
 
 @router.get("/admin/financials")

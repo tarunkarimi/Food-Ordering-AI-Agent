@@ -23,6 +23,8 @@ const links = [
   { to: "/menu", label: "Explore", icon: Utensils },
   { to: "/assistant", label: "FoodAI", icon: Bot },
   { to: "/orders", label: "My Orders", icon: ClipboardList },
+  { to: "/notifications", label: "Notifications", icon: ClipboardList },
+  { to: "/support", label: "Support", icon: ClipboardList },
   { to: "/profile", label: "Profile", icon: UserRound },
 ];
 
@@ -54,7 +56,10 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
       ? { to: "/ops/delivery/financials", label: "Delivery earnings", icon: Bike }
       : null,
     roles.some((entry) => entry.role === "administrator")
-      ? { to: "/ops/admin", label: "Campaigns", icon: ShieldCheck }
+      ? { to: "/ops/admin", label: "Admin ops", icon: ShieldCheck }
+      : null,
+    roles.some((entry) => entry.role === "administrator")
+      ? { to: "/ops/admin/campaigns", label: "Campaigns", icon: ShieldCheck }
       : null,
     roles.some((entry) => entry.role === "administrator")
       ? { to: "/ops/admin/financials", label: "Financials", icon: ShieldCheck }

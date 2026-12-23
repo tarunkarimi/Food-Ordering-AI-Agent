@@ -489,6 +489,7 @@ function Run-DatabaseTests {
         "tests/test_chat_cart_service.py",
         "tests/test_chat_delivery_address.py",
         "tests/test_customer_engagement_api.py",
+        "tests/test_customer_operations_batch16.py",
         "tests/test_auth_me.py",
         "tests/test_operations_api.py",
         "tests/test_operations_service.py",

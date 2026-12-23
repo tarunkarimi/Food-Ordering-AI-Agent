@@ -3,6 +3,13 @@
 from src.db.models.ai_memory import UserAIMemory
 from src.db.models.cart import Cart, CartItem
 from src.db.models.customer_engagement import RestaurantFavorite, RestaurantReview
+from src.db.models.customer_operations import (
+    CustomerNotification,
+    CustomerSupportAudit,
+    CustomerSupportRequest,
+    NotificationDelivery,
+    NotificationPreference,
+)
 from src.db.models.delivery import (
     DeliveryLocation,
     DeliveryPartnerProfile,
@@ -43,6 +50,9 @@ from src.db.models.user_preferences import UserPreferences
 __all__ = [
     "Cart",
     "CartItem",
+    "CustomerNotification",
+    "CustomerSupportAudit",
+    "CustomerSupportRequest",
     "DeliveryAssignment",
     "DeliveryAssignmentEvent",
     "DeliveryLocation",
@@ -55,6 +65,8 @@ __all__ = [
     "LoyaltyRedemptionReservation",
     "LoyaltyTransaction",
     "OrderHistory",
+    "NotificationDelivery",
+    "NotificationPreference",
     "OrderLifecycleEvent",
     "OrderLifecycleOutbox",
     "OrderOperation",

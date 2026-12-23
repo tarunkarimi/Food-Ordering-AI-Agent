@@ -85,13 +85,18 @@ test("expanded menu is organized, searchable, filterable and keeps cross-categor
   await expect(page.locator(".menu-category-section")).toHaveCount(18);
   await expect(page.locator(".catalog-grid .food-photo")).toHaveCount(MENU.length);
   await expect(page.locator(".food-photo-unavailable-label")).toHaveCount(MENU.length);
-  await expect(page.getByRole("img", { name: "Tomato Soup photo unavailable" })).toBeVisible();
+  await page.locator(".food-photo-unavailable-label").first().evaluate((element) => element.scrollIntoView({ block: "center" }));
+  await expect(page.locator(".food-card").first()).toHaveClass(/is-revealed/);
+  await expect(page.locator(".food-photo-unavailable-label").first()).toHaveAttribute("aria-label", "Tomato Soup photo unavailable");
 
   await page.getByRole("button", { name: "Vegetarian", exact: true }).click();
   await expect(page.locator(".catalog-result-label")).toHaveText("14 dishes");
   await expect(page.getByRole("heading", { name: "Chicken Tikka", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Non-vegetarian", exact: true }).click();
   await expect(page.locator(".catalog-result-label")).toHaveText("4 dishes");
+  const chickenTikkaCard = page.locator(".food-card").filter({ hasText: "Chicken Tikka" });
+  await chickenTikkaCard.evaluate((element) => element.scrollIntoView({ block: "center" }));
+  await expect(chickenTikkaCard).toHaveClass(/is-revealed/);
   await expect(page.getByRole("heading", { name: "Chicken Tikka", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "All dishes", exact: true }).click();
 

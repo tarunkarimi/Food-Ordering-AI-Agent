@@ -22,6 +22,7 @@ from src.db.models import (
     UserRoleAssignment,
 )
 from src.services.menu_backend import menu_service_headers
+from src.services.notifications import queue_order_notification
 from src.services.promotions import (
     PromotionAdminPrincipal,
     award_completed_order_points,
@@ -387,6 +388,30 @@ def transition_order(
         actor_user_id=actor_user_id, actor_role=actor_role,
         idempotency_key=idempotency_key, status="pending", attempts=0,
     ))
+    notification_types = {
+        "rejected": "restaurant_rejected",
+        "preparing": "preparing",
+        "ready_for_pickup": "ready_for_pickup",
+        "assigned_to_delivery": "delivery_assigned",
+        "delivery_accepted": "delivery_accepted",
+        "picked_up": "picked_up",
+        "out_for_delivery": "out_for_delivery",
+        "delivered": "delivered",
+        "failed_delivery": "failed_delivery",
+        "cancelled": "cancelled",
+    }
+    notification_type = notification_types.get(target_status)
+    if notification_type:
+        queue_order_notification(
+            db, user_id=owner_id, order_id=order.order_id, event_type=notification_type,
+            event_key=f"lifecycle:{idempotency_key}",
+        )
+    if target_status == "assigned_to_delivery" and actor_role == "delivery_partner":
+        queue_order_notification(
+            db, user_id=actor_user_id, order_id=order.order_id, event_type="order_changed",
+            event_key=f"delivery-assigned:{idempotency_key}", title="Delivery assigned",
+            body=f"Order {order.order_id} is now assigned to you.",
+        )
 
     if target_status in DELIVERY_ASSIGNMENT_STATUS:
         assignment = db.scalar(

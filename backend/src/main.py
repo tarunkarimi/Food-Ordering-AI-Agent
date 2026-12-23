@@ -17,6 +17,7 @@ from src.observability.health import get_readiness
 from src.observability.middleware import ObservabilityMiddleware
 from src.observability.security_headers import SecurityHeadersMiddleware
 from src.services.operations import dispatch_lifecycle_outbox
+from src.services.notifications import dispatch_notification_outbox
 
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ async def _lifecycle_outbox_worker() -> None:
         try:
             def dispatch() -> int:
                 with SessionLocal() as db:
-                    return dispatch_lifecycle_outbox(db, limit=25)
+                    return dispatch_lifecycle_outbox(db, limit=25) + dispatch_notification_outbox(db, limit=25)
 
             processed = await asyncio.to_thread(dispatch)
             await asyncio.sleep(1 if processed else 15)

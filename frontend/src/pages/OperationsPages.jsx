@@ -126,6 +126,7 @@ export function RestaurantOperationsPage({ user }) {
   const [subdomain, setSubdomain] = useState(scopes[0] || "");
   const [orders, setOrders] = useState([]);
   const [stats, setStats] = useState(null);
+  const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState("");
   const [error, setError] = useState("");
@@ -134,8 +135,10 @@ export function RestaurantOperationsPage({ user }) {
     if (!subdomain) return;
     try {
       const { orderData, statsData } = await fetchRestaurantOperations(subdomain);
+      const reportData = await requestJson(`/api/operations/restaurant/report?subdomain=${encodeURIComponent(subdomain)}`).catch(() => null);
       setOrders(orderData.orders || []);
       setStats(statsData);
+      setReport(reportData);
     } catch (loadError) {
       setError(loadError.message || "Restaurant orders are unavailable.");
     } finally {
@@ -157,6 +160,7 @@ export function RestaurantOperationsPage({ user }) {
         if (!active) return;
         setOrders(orderData.orders || []);
         setStats(statsData);
+        void requestJson(`/api/operations/restaurant/report?subdomain=${encodeURIComponent(subdomain)}`).then(setReport).catch(() => setReport(null));
       })
       .catch((loadError) => {
         if (active) setError(loadError.message || "Restaurant orders are unavailable.");
@@ -193,6 +197,7 @@ export function RestaurantOperationsPage({ user }) {
       {scopes.length > 1 && <label className="ops-scope-picker">Restaurant<select value={subdomain} onChange={(event) => { setLoading(true); setError(""); setSubdomain(event.target.value); }}>{scopes.map((scope) => <option key={scope} value={scope}>{scope}</option>)}</select></label>}
       <ErrorNotice error={error} />
       {stats && <div className="ops-metrics"><article><strong>{stats.total_orders}</strong><span>Total orders</span></article>{Object.entries(stats.by_status || {}).map(([key, value]) => <article key={key}><strong>{value}</strong><span>{key.replaceAll("_", " ")}</span></article>)}</div>}
+      {report && <section className="ops-order-card"><h2>{report.business_type === "grocery" ? "Store performance" : "Business performance"}</h2><div className="ops-metrics"><article><strong>₹{Number(report.sales?.completed_gross || 0).toFixed(2)}</strong><span>Completed gross sales</span></article><article><strong>₹{Number(report.financials?.net_earnings || 0).toFixed(2)}</strong><span>Net earnings</span></article><article><strong>₹{Number(report.financials?.commission || 0).toFixed(2)}</strong><span>Commission</span></article><article><strong>{report.inventory?.available_products ?? 0}/{report.inventory?.total_products ?? 0}</strong><span>Available products</span></article></div><h3>Top products</h3>{(report.products || []).map((product) => <p key={product.title}>{product.title} · {product.units_sold} sold · ₹{Number(product.gross_sales).toFixed(2)}</p>)}<h3>Settlements</h3>{(report.financials?.settlements || []).map((settlement) => <p key={settlement.id}>Settlement {settlement.id} · {settlement.status} · ₹{settlement.amount}</p>)}</section>}
       {!subdomain ? <p className="ops-empty">No restaurant is assigned to this account.</p> : loading ? <p role="status">Loading restaurant orders…</p> : orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><p>{order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)} · {order.created_at ? new Date(order.created_at).toLocaleString() : "Time unavailable"}</p>{order.delivery_address && <p>Deliver to {order.delivery_address.recipient_name}, {order.delivery_address.city}</p>}<div className="ops-order-actions">{pending === order.order_id ? <span role="status">Updating…</span> : statusActions(order, transition)}</div>{order.substitution_preference !== "reject" && <StoreSubstitutionPanel order={order} subdomain={subdomain} />}</article>)}</div> : !error && <p className="ops-empty">No orders are currently assigned to this restaurant.</p>}
     </section>
   );
@@ -208,11 +213,14 @@ export function DeliveryOperationsPage() {
   const [profileForm, setProfileForm] = useState({ phone: "", vehicle_type: "bike" });
   const [otp, setOtp] = useState("");
   const [otpOrder, setOtpOrder] = useState("");
+  const [history, setHistory] = useState([]);
 
   const load = useCallback(async () => {
     try {
       const { orderData, statsData, profileData } = await fetchDeliveryOperations();
+      const historyData = await requestJson("/api/operations/delivery/history");
       setOrders(orderData.orders || []);
+      setHistory(historyData.orders || []);
       setStats(statsData);
       setProfile(profileData.profile);
       if (profileData.profile) setProfileForm({ phone: profileData.profile.phone || "", vehicle_type: profileData.profile.vehicle_type || "bike" });
@@ -237,6 +245,7 @@ export function DeliveryOperationsPage() {
         setOrders(orderData.orders || []);
         setStats(statsData);
         setProfile(profileData.profile);
+        void requestJson("/api/operations/delivery/history").then((result) => { if (active) setHistory(result.orders || []); }).catch(() => {});
       })
       .catch((loadError) => {
         if (active) setError(loadError.message || "Delivery tasks are unavailable.");
@@ -313,8 +322,44 @@ export function DeliveryOperationsPage() {
       <div className="ops-metrics"><article><strong>{stats.active}</strong><span>Active assignments</span></article><article><strong>{stats.delivered}</strong><span>Delivered</span></article><article><strong>{stats.total}</strong><span>Total assignments</span></article></div>
       <ErrorNotice error={error} />
       {loading ? <p role="status">Loading delivery tasks…</p> : orders.length ? <div className="ops-order-list">{orders.map((order) => <article className="ops-order-card" key={order.order_id}><div className="ops-order-title"><div><p className="eyebrow">{order.restaurant_name}</p><strong>{order.order_id}</strong></div><OrderStatus status={order.status} /></div><p>{order.total_items} item(s) · ₹{Number(order.final_total).toFixed(2)}</p>{order.available_to_claim ? <p>Pickup and delivery details are shown after claiming this order.</p> : order.delivery_address && <address>{order.delivery_address.recipient_name}<br />{order.delivery_address.house_building}, {order.delivery_address.street_locality}<br />{order.delivery_address.city}, {order.delivery_address.state} {order.delivery_address.postal_code}<br />{order.delivery_address.phone}</address>}<div className="ops-order-actions">{pending === order.order_id ? <span role="status">Updating…</span> : actions(order)}</div></article>)}</div> : !error && <p className="ops-empty">No eligible or assigned deliveries right now.</p>}
+      <h2>Delivery history</h2>{history.map((order) => <article className="ops-order-card" key={order.order_id}><strong>{order.order_id}</strong><p>{order.delivery_assignment_status?.replaceAll("_", " ")} · {order.status?.replaceAll("_", " ")}</p><p>{order.created_at ? new Date(order.created_at).toLocaleString() : ""}</p></article>)}
     </section>
   );
+}
+
+export function AdministratorOperationsPage() {
+  const [data, setData] = useState(null);
+  const [health, setHealth] = useState(null);
+  const [support, setSupport] = useState([]);
+  const [error, setError] = useState("");
+  const load = useCallback(async () => {
+    setError("");
+    try {
+      const [stats, orders, delivery, notifications, requests] = await Promise.all([
+        requestJson("/api/operations/admin/stats"), requestJson("/api/operations/admin/orders?limit=100"),
+        requestJson("/api/operations/admin/delivery/partners"), requestJson("/api/notifications/admin/delivery-health"),
+        requestJson("/api/support/admin?limit=100"),
+      ]);
+      setData({ stats, orders: orders.orders || [], delivery: delivery.partners || [] });
+      setHealth(notifications.delivery); setSupport(requests.requests || []);
+    } catch (cause) { setError(cause.message || "Administrator operations are unavailable."); }
+  }, []);
+  useEffect(() => { const timer = setTimeout(() => { void load(); }, 0); return () => clearTimeout(timer); }, [load]);
+  async function resolve(item, status) {
+    const notes = window.prompt("Resolution notes (required):", item.resolution_notes || "");
+    if (!notes?.trim()) return;
+    try {
+      const result = await requestJson(`/api/support/admin/${encodeURIComponent(item.id)}`, { method: "PATCH", body: JSON.stringify({ status, resolution_notes: notes.trim() }) });
+      setSupport((items) => items.map((current) => current.id === item.id ? { ...current, ...result.request } : current));
+    }
+    catch (cause) { setError(cause.message || "Support request could not be updated."); }
+  }
+  return <section className="ops-page"><OperationsHeading kicker="ADMINISTRATION" title="Platform operations" description="Review persisted orders, delivery activity, support workload, and notification delivery health." onRefresh={load} loading={!data} /><ErrorNotice error={error}/>
+    {data && <><div className="ops-metrics">{Object.entries(data.stats || {}).filter(([, value]) => typeof value === "number").map(([key, value]) => <article key={key}><strong>{value}</strong><span>{key.replaceAll("_", " ")}</span></article>)}<article><strong>{data.delivery.length}</strong><span>Delivery partners</span></article><article><strong>{support.filter((item) => ["open", "in_review"].includes(item.status)).length}</strong><span>Open support requests</span></article></div><h2>Recent platform orders</h2>{data.orders.map((order) => <article className="ops-order-card" key={order.order_id}><strong>{order.order_id}</strong><p>{order.restaurant_name} · {order.status} · ₹{Number(order.final_total || 0).toFixed(2)}</p></article>)}</>}
+    {health && <section className="ops-order-card"><h2>Notification delivery</h2><p>Pending {health.pending} · Sent {health.sent} · Failed {health.failed} · Skipped {health.skipped}</p></section>}
+    <h2>Customer support queue</h2>{support.map((item) => <article className="ops-order-card" key={item.id}><p className="eyebrow">{item.customer_reference} · {item.status} · {item.category}</p><h3>{item.subject}</h3><p>{item.description}</p><p>{item.order_id ? `Order ${item.order_id}` : "Account request"}</p>{item.resolution_notes && <p>Resolution: {item.resolution_notes}</p>}{(item.history || []).map((event, index) => <p key={`${event.created_at}-${index}`}>{event.action}: {event.from_status || "new"} → {event.to_status} · {event.note}</p>)}<button className="primary-action" onClick={() => resolve(item, "in_review")}>Review</button><button className="secondary-action" onClick={() => resolve(item, "resolved")}>Resolve</button></article>)}
+    <p><a className="secondary-action" href="/ops/admin/financials">Payment, refund, and settlement operations</a></p>
+  </section>;
 }
 
 const EMPTY_CAMPAIGN = {

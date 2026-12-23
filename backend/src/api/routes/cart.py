@@ -35,6 +35,7 @@ from src.services.order_history import (
 )
 from src.services.ordering_intelligence import is_menu_item_available
 from src.services.menu_backend import menu_service_headers
+from src.services.notifications import queue_order_notification
 from src.observability import log_event
 from src.db.models.order_operation import OrderOperation
 from src.services.order_operations import (
@@ -976,6 +977,10 @@ def checkout_authenticated_cart(
             payment_status=result.get("payment_status", "cod_due"),
             currency=result.get("currency", "INR"),
         )
+        queue_order_notification(
+            db, user_id=auth.user.id, order_id=order_id, event_type="order_placed",
+            event_key=f"order-created:{order_id}",
+        )
         if coupon_code is not None and payload.get("payment_method") != "online":
             finalize_promotion_redemption(
                 db,
@@ -1017,7 +1022,10 @@ def checkout_authenticated_cart(
         db.commit()
     except Exception as exc:
         db.rollback()
-        log_event(logger, "checkout.reconciliation_failure", level=logging.ERROR, operation_id=operation.id)
+        database_constraint = getattr(getattr(getattr(exc, "orig", None), "diag", None), "constraint_name", None)
+        database_column = getattr(getattr(getattr(exc, "orig", None), "diag", None), "column_name", None)
+        database_sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        log_event(logger, "checkout.reconciliation_failure", level=logging.ERROR, operation_id=operation.id, error_type=type(exc).__name__, database_constraint=database_constraint, database_column=database_column, database_sqlstate=database_sqlstate)
         raise HTTPException(
             status_code=503,
             detail="The ordering service confirmed the order; order history is being reconciled. Retry with the same checkout key.",
@@ -1249,6 +1257,10 @@ def cancel_authenticated_order(
         }
         if refund_result is not None:
             cancellation_result["refund"] = refund_result
+            queue_order_notification(
+                db, user_id=auth.user.id, order_id=requested_order_id,
+                event_type="refund_initiated", event_key=f"refund-initiated:{refund_result.get('refund_id')}",
+            )
         mark_operation_complete(db, operation, response=cancellation_result)
         log_event(logger, "cancellation.reconciliation_succeeded", operation_id=operation.id)
         return cancellation_result

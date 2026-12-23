@@ -52,6 +52,8 @@ test("restaurant role can advance an assigned order through its dashboard", asyn
       await route.fulfill({
         json: { total_orders: 1, by_status: { [state.status]: 1 } },
       });
+    } else if (path === "/api/operations/restaurant/report" && method === "GET") {
+      await route.fulfill({ json: { business_type: "restaurant", sales: { completed_gross: "20.00" }, financials: { net_earnings: "18.00", commission: "2.00", settlements: [] }, inventory: { total_products: 1, available_products: 1 }, products: [] } });
     } else if (path === "/api/operations/restaurant/orders/OPS-SYNTHETIC-001/substitutions" && method === "GET") {
       await route.fulfill({ json: { items: [] } });
     } else if (path === "/api/operations/restaurant/orders/OPS-SYNTHETIC-001/transition" && method === "POST") {

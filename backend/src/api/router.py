@@ -9,6 +9,8 @@ from src.api.routes.chats import router as chat_router
 from src.api.routes.customer_engagement import router as customer_engagement_router
 from src.api.routes.orders import router as orders_router
 from src.api.routes.payments import router as payments_router
+from src.api.routes.notifications import router as notifications_router
+from src.api.routes.support import router as support_router
 from src.api.routes.operations import router as operations_router
 from src.api.routes.promotions import router as promotions_router
 from src.api.routes.ordering_intelligence import (
@@ -45,6 +47,18 @@ api_router.include_router(
     payments_router,
     prefix="/api/payments",
     tags=["payments-and-financials"],
+)
+
+api_router.include_router(
+    notifications_router,
+    prefix="/api/notifications",
+    tags=["customer-notifications"],
+)
+
+api_router.include_router(
+    support_router,
+    prefix="/api/support",
+    tags=["customer-support"],
 )
 
 api_router.include_router(

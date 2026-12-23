@@ -51,6 +51,7 @@ from src.services.promotions import (
     update_promotion_campaign,
 )
 from src.services.menu_backend import menu_service_headers
+from src.services.notifications import queue_order_notification, notification_delivery_health
 
 
 router = APIRouter()
@@ -339,7 +340,7 @@ def restaurant_propose_substitution(
     if not idempotency_key:
         raise HTTPException(status_code=422, detail="Idempotency-Key is required.")
     order = _owned_order_for_substitution(db, order_id=order_id, user_id=auth.user.id, subdomain=subdomain)
-    return _substitution_upstream(
+    result = _substitution_upstream(
         "POST", f"/orders/{quote(order_id, safe='')}/substitutions/{item_id}/propose",
         params={"subdomain": subdomain},
         payload={
@@ -348,6 +349,10 @@ def restaurant_propose_substitution(
         },
         idempotency_key=idempotency_key,
     )
+    queue_order_notification(db, user_id=order.user_id, order_id=order.order_id,
+                             event_type="substitution_proposed", event_key=f"substitution:{idempotency_key}:proposed")
+    db.commit()
+    return result
 
 
 @router.get("/orders/{order_id}/substitutions")
@@ -381,6 +386,9 @@ def customer_decide_substitution(
         payload={"user_id": str(auth.user.id), **request.model_dump()},
         idempotency_key=idempotency_key,
     )
+    decision_type = "substitution_approved" if result.get("status") == "approved" else "substitution_rejected"
+    queue_order_notification(db, user_id=order.user_id, order_id=order.order_id,
+                             event_type=decision_type, event_key=f"substitution:{idempotency_key}:{result.get('status')}")
     if result.get("status") == "approved" and result.get("price_delta") is not None:
         delta = Decimal(str(result["price_delta"]))
         try:
@@ -407,7 +415,7 @@ def customer_decide_substitution(
                 order.items_json = json.dumps(items)
         except (TypeError, ValueError):
             pass
-        db.commit()
+    db.commit()
     return result
 
 
@@ -461,6 +469,97 @@ def restaurant_stats(
     ).all()
     by_status = {row[0]: int(row[1]) for row in rows}
     return {"subdomain": subdomain, "total_orders": sum(by_status.values()), "by_status": by_status}
+
+
+@router.get("/restaurant/report")
+def restaurant_business_report(
+    subdomain: str = Query(..., min_length=1, max_length=255),
+    from_date: datetime | None = None,
+    to_date: datetime | None = None,
+    auth: AuthenticatedSession = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Scoped sales, product and Batch 15 ledger report for one business."""
+    _require_role(db, user_id=auth.user.id, role="restaurant_partner", subdomain=subdomain)
+    start = from_date.replace(tzinfo=timezone.utc) if from_date and from_date.tzinfo is None else from_date
+    end = to_date.replace(tzinfo=timezone.utc) if to_date and to_date.tzinfo is None else to_date
+    if start and end and start > end:
+        raise HTTPException(status_code=422, detail="The report date range is invalid.")
+    orders_query = select(OrderHistory).where(OrderHistory.subdomain == subdomain)
+    if start:
+        orders_query = orders_query.where(OrderHistory.created_at >= start)
+    if end:
+        orders_query = orders_query.where(OrderHistory.created_at <= end)
+    orders = db.scalars(orders_query.order_by(OrderHistory.created_at.desc(), OrderHistory.id.desc()).limit(10000)).all()
+    by_status: dict[str, int] = {}
+    completed_revenue = Decimal("0.00")
+    products: dict[str, dict[str, Any]] = {}
+    substitution_counts: dict[str, int] = {}
+    for order in orders:
+        by_status[order.status] = by_status.get(order.status, 0) + 1
+        if order.status in {"delivered", "completed"}:
+            completed_revenue += Decimal(str(order.final_total or 0))
+        try:
+            items = json.loads(order.items_json)
+        except (TypeError, ValueError):
+            items = []
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "Unknown item")[:160]
+            quantity = max(0, int(item.get("quantity") or 0))
+            entry = products.setdefault(title, {"title": title, "units_sold": 0, "orders": 0, "gross_sales": Decimal("0.00")})
+            if quantity:
+                entry["units_sold"] += quantity
+                entry["orders"] += 1
+                entry["gross_sales"] += Decimal(str(item.get("base_price") or 0)) * quantity
+            substitution = str(item.get("substitution_status") or "none")
+            substitution_counts[substitution] = substitution_counts.get(substitution, 0) + 1
+    try:
+        catalog_response = requests.get(
+            f"{config.MENU_BACKEND_URL.rstrip('/')}/restaurants/{quote(subdomain, safe='')}",
+            timeout=config.DOWNSTREAM_REQUEST_TIMEOUT_SECONDS,
+        )
+        catalog_response.raise_for_status()
+        catalog = catalog_response.json()
+        if not isinstance(catalog, dict) or catalog.get("subdomain") != subdomain:
+            raise ValueError("invalid store catalog")
+    except (requests.RequestException, ValueError, TypeError):
+        raise HTTPException(status_code=503, detail="Business catalog reporting is temporarily unavailable.") from None
+    financial_params: dict[str, str] = {"recipient_type": "restaurant", "recipient_id": subdomain}
+    if start:
+        financial_params["from_date"] = start.isoformat()
+    if end:
+        financial_params["to_date"] = end.isoformat()
+    try:
+        response = requests.get(f"{config.MENU_BACKEND_URL.rstrip('/')}/financials", params=financial_params,
+                                headers=menu_service_headers(), timeout=config.DOWNSTREAM_REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        finance = response.json()
+        if not isinstance(finance, dict):
+            raise ValueError("invalid financial report")
+    except (requests.RequestException, ValueError, TypeError):
+        raise HTTPException(status_code=503, detail="Financial reporting is temporarily unavailable.") from None
+    net_earnings = sum((Decimal(str(row.get("amount", "0"))) for row in finance.get("entries", [])), Decimal("0.00"))
+    commission = sum((Decimal(str(row.get("amount", "0"))) for row in finance.get("commissions", [])), Decimal("0.00"))
+    return {
+        "subdomain": subdomain,
+        "business_type": catalog.get("business_type", "restaurant"),
+        "period": {"from": start.isoformat() if start else None, "to": end.isoformat() if end else None},
+        "orders": {"total": len(orders), "by_status": by_status,
+                   "completed": by_status.get("delivered", 0) + by_status.get("completed", 0),
+                   "cancelled": by_status.get("cancelled", 0), "rejected": by_status.get("rejected", 0)},
+        "sales": {"completed_gross": str(completed_revenue), "currency": "INR"},
+        "financials": {"net_earnings": str(net_earnings), "commission": str(commission),
+                       "currency": "INR", "settlements": finance.get("settlements", [])},
+        "products": sorted(({**row, "gross_sales": str(row["gross_sales"])} for row in products.values()),
+                           key=lambda row: (-row["units_sold"], row["title"]))[:25],
+        "inventory": {"total_products": int(catalog.get("total_item_count", 0)),
+                      "available_products": int(catalog.get("available_item_count", 0))},
+        "substitutions": substitution_counts,
+    }
 
 
 @router.post("/restaurant/orders/{order_id}/transition")

@@ -369,6 +369,14 @@ def financial_report(session: Session, *, recipient_type: str | None = None, rec
         entries_query = entries_query.where(FinancialLedgerEntry.created_at <= to_date)
         settlements_query = settlements_query.where(FinancialSettlement.created_at <= to_date)
     entries = list(session.scalars(entries_query))
+    commission_query = select(FinancialLedgerEntry).where(FinancialLedgerEntry.entry_type == "platform_commission").order_by(FinancialLedgerEntry.created_at.desc()).limit(500)
+    if recipient_type == "restaurant" and recipient_id:
+        commission_query = commission_query.join(MenuOrder, MenuOrder.id == FinancialLedgerEntry.order_id).where(MenuOrder.subdomain == recipient_id)
+    if from_date:
+        commission_query = commission_query.where(FinancialLedgerEntry.created_at >= from_date)
+    if to_date:
+        commission_query = commission_query.where(FinancialLedgerEntry.created_at <= to_date)
+    commissions = list(session.scalars(commission_query))
     settlements = list(session.scalars(settlements_query))
     payments_query = select(PaymentAttempt).order_by(PaymentAttempt.created_at.desc()).limit(500)
     refunds_query = select(PaymentRefund).order_by(PaymentRefund.created_at.desc()).limit(500)
@@ -397,6 +405,7 @@ def financial_report(session: Session, *, recipient_type: str | None = None, rec
         "payments": [{"id": row.id, "order_id": row.order_id, "provider": row.provider, "provider_order_id": row.provider_order_id, "amount": str(row.amount), "currency": row.currency, "status": row.status, "created_at": row.created_at.isoformat()} for row in payments],
         "refunds": [{"id": row.id, "order_id": row.order_id, "provider_refund_id": row.provider_refund_id, "amount": str(row.amount), "currency": row.currency, "status": row.status, "reason": row.reason, "created_at": row.created_at.isoformat()} for row in refunds],
         "entries": [{"id": row.id, "order_id": row.order_id, "recipient_type": row.recipient_type, "recipient_id": row.recipient_id, "type": row.entry_type, "amount": str(row.amount), "currency": row.currency, "settlement_id": row.settlement_id, "created_at": row.created_at.isoformat()} for row in entries],
+        "commissions": [{"id": row.id, "order_id": row.order_id, "amount": str(row.amount), "currency": row.currency, "created_at": row.created_at.isoformat()} for row in commissions] if recipient_type == "restaurant" else [],
         "settlements": [{"id": row.id, "recipient_type": row.recipient_type, "recipient_id": row.recipient_id, "amount": str(row.amount), "currency": row.currency, "status": row.status, "transaction_reference": row.transaction_reference, "created_at": row.created_at.isoformat()} for row in settlements],
     }
 

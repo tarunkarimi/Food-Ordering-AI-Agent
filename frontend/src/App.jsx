@@ -23,6 +23,7 @@ import {
 } from "./pages/CustomerPages";
 import {
   CampaignAdminPage,
+  AdministratorOperationsPage,
   DeliveryZoneAdminPage,
   FinancialAdminPage,
   PartnerFinancialsPage,
@@ -30,6 +31,7 @@ import {
   RestaurantOperationsPage,
 } from "./pages/OperationsPages";
 import { RestaurantManagementPage } from "./pages/RestaurantManagementPages";
+import { CustomerNotificationsPage, CustomerSupportPage } from "./pages/CustomerOperationsPages";
 
 const MENU_API = import.meta.env.VITE_MENU_API_URL || "/menu-api";
 // Local development routes backend calls through the Vite proxy so the
@@ -259,12 +261,15 @@ function resolveRoute(path) {
   if (normalized === "/ops/restaurant/financials") return { page: "partner-financials" };
   if (normalized === "/ops/delivery") return { page: "delivery-operations" };
   if (normalized === "/ops/delivery/financials") return { page: "partner-financials" };
-  if (normalized === "/ops/admin") return { page: "campaign-admin" };
+  if (normalized === "/ops/admin") return { page: "admin-operations" };
+  if (normalized === "/ops/admin/campaigns") return { page: "campaign-admin" };
   if (normalized === "/ops/admin/financials") return { page: "financial-admin" };
   if (normalized === "/ops/admin/delivery-zones") return { page: "delivery-zone-admin" };
   if (normalized === "/partner") return { page: "restaurant-management" };
   if (normalized === "/restaurants") return { page: "restaurants" };
   if (normalized === "/favorites") return { page: "favorites" };
+  if (normalized === "/notifications") return { page: "notifications" };
+  if (normalized === "/support") return { page: "support" };
   const restaurantMatch = normalized.match(/^\/restaurants\/([^/]+)$/);
   if (restaurantMatch) {
     try { return { page: "restaurant-detail", subdomain: decodeURIComponent(restaurantMatch[1]) }; }
@@ -1870,6 +1875,12 @@ function App({ authenticatedUser, onSignOut }) {
     case "profile":
       pageContent = <ProfilePage user={authenticatedUser} onSignOut={onSignOut} />;
       break;
+    case "notifications":
+      pageContent = <CustomerNotificationsPage />;
+      break;
+    case "support":
+      pageContent = <CustomerSupportPage />;
+      break;
     case "restaurant-operations":
       pageContent = <RestaurantOperationsPage user={authenticatedUser} />;
       break;
@@ -1878,6 +1889,9 @@ function App({ authenticatedUser, onSignOut }) {
       break;
     case "campaign-admin":
       pageContent = <CampaignAdminPage />;
+      break;
+    case "admin-operations":
+      pageContent = <AdministratorOperationsPage />;
       break;
     case "delivery-zone-admin":
       pageContent = <DeliveryZoneAdminPage />;

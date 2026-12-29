@@ -173,6 +173,36 @@ function decodeEscapedText(text) {
   }
 }
 
+function buildAssistantGreeting(restaurantName, restaurantMetadata = null, { switched = false } = {}) {
+  const name = String(restaurantName || "your selected restaurant").trim() || "your selected restaurant";
+  const itemCount = Number(restaurantMetadata?.item_count);
+  const isDemo = restaurantMetadata?.listing_type === "demo";
+  const catalogEmpty = Number.isFinite(itemCount)
+    ? itemCount === 0
+    : Array.isArray(restaurantMetadata?.items) && restaurantMetadata.items.length === 0;
+  const switchPrefix = switched
+    ? `You're now chatting about ${name}. Previous restaurant chat turns were cleared so recommendations stay on this menu only.\n\n`
+    : "";
+  if (catalogEmpty && isDemo) {
+    return (
+      `${switchPrefix}Namaste! I'm your FoodAI assistant for ${name}. ` +
+      "This listing does not yet have a verified orderable menu, so I cannot invent dishes or prices. " +
+      "Ask me about FoodAI ordering help, or pick another restaurant from the Restaurants tab."
+    );
+  }
+  if (catalogEmpty) {
+    return (
+      `${switchPrefix}Namaste! I'm your FoodAI assistant for ${name}. ` +
+      "The current catalog has no dishes yet, so I cannot recommend items until a menu is available."
+    );
+  }
+  return (
+    `${switchPrefix}Namaste! I'm your FoodAI assistant for ${name}. ` +
+    "Ask about dishes, ingredients, dietary options, or prices from this restaurant's live menu. " +
+    "I only recommend items that exist on the current catalog."
+  );
+}
+
 const NO_VARIATION_ID = "no_variant";
 const MAX_CART_LINE_QUANTITY = 99;
 
@@ -343,6 +373,8 @@ function App({ authenticatedUser, onSignOut }) {
   const [restaurantsTotal, setRestaurantsTotal] = useState(0);
   const [restaurantFacets, setRestaurantFacets] = useState({ cities: [], cuisines: [], localities: [] });
   const [topRatedRestaurants, setTopRatedRestaurants] = useState([]);
+  const [homeGroceryListings, setHomeGroceryListings] = useState([]);
+  const [homeGroceryProducts, setHomeGroceryProducts] = useState([]);
   const [restaurantRequest, setRestaurantRequest] = useState({
     q: "", city: "", cuisine: "", locality: "", delivery: "all", diet: "all",
     menu_price: "all", min_rating: "", sort: "name", offset: 0,
@@ -379,8 +411,7 @@ function App({ authenticatedUser, onSignOut }) {
   const [messages, setMessages] = useState([
     {
       role: "assistant",
-      content:
-        "Namaste! 🙏 I'm your AI food assistant. Ask me about the menu or tell me what you'd like to order.",
+      content: buildAssistantGreeting("your selected restaurant"),
     },
   ]);
 
@@ -392,6 +423,7 @@ function App({ authenticatedUser, onSignOut }) {
   const [deliveryAddressError, setDeliveryAddressError] = useState("");
   const [cartUpdating, setCartUpdating] =
     useState(false);
+  const [notificationUnread, setNotificationUnread] = useState(0);
 
   useEffect(() => {
     if (!["restaurants", "restaurant-detail", "favorites"].includes(route.page)) {
@@ -412,6 +444,7 @@ function App({ authenticatedUser, onSignOut }) {
       })
       .catch((error) => {
         if (active && requestVersion === favoritesRequestVersion.current) {
+          setFavorites([]);
           setFavoritesError(error.message || "Saved restaurants could not be loaded.");
         }
       })
@@ -421,8 +454,28 @@ function App({ authenticatedUser, onSignOut }) {
     return () => { active = false; };
   }, [authenticatedUser?.id, favoritesReloadKey, route.page]);
 
+  useEffect(() => {
+    if (!authenticatedUser?.id) {
+      setNotificationUnread(0);
+      return undefined;
+    }
+    let active = true;
+    apiRequest("/api/notifications?limit=1")
+      .then(async (response) => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data) return;
+        if (active) setNotificationUnread(Number(data.unread) || 0);
+      })
+      .catch(() => {
+        if (active) setNotificationUnread(0);
+      });
+    return () => {
+      active = false;
+    };
+  }, [authenticatedUser?.id, path, route.page]);
+
   async function toggleFavorite(subdomain) {
-    if (favoritePending) return;
+    if (favoritePending || !subdomain) return;
     const saved = favorites.some((favorite) => favorite.subdomain === subdomain);
     favoritesRequestVersion.current += 1;
     setFavoritePending(subdomain);
@@ -434,7 +487,12 @@ function App({ authenticatedUser, onSignOut }) {
       );
       if (!response.ok) {
         const data = await response.json().catch(() => null);
-        throw new Error(data?.detail || "Your saved restaurants could not be updated.");
+        const detail = data?.detail;
+        throw new Error(
+          typeof detail === "string"
+            ? detail
+            : "Your saved restaurants could not be updated.",
+        );
       }
       favoritesRequestVersion.current += 1;
       if (saved) {
@@ -460,6 +518,7 @@ function App({ authenticatedUser, onSignOut }) {
   const [trackingLoading, setTrackingLoading] = useState(false);
   const [trackingError, setTrackingError] = useState("");
   const [cancellingOrderId, setCancellingOrderId] = useState(null);
+  const [reorderingOrderId, setReorderingOrderId] = useState(null);
   const [orderActionError, setOrderActionError] = useState("");
   const [placingOrder, setPlacingOrder] =
     useState(false);
@@ -487,6 +546,17 @@ function App({ authenticatedUser, onSignOut }) {
 
     return newSession;
   });
+  const deliveryAddressPreview = useMemo(() => {
+    try {
+      const raw = sessionStorage.getItem(`food_agent_delivery_address:${sessionId}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed?.recipient_name?.trim()) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }, [sessionId, route.page]);
   const [appliedCoupon, setAppliedCoupon] = useState(() => {
     try {
       return sessionStorage.getItem(`food_agent_coupon:${sessionId}`) || "";
@@ -521,6 +591,7 @@ function App({ authenticatedUser, onSignOut }) {
         }
       : null;
   const deliveryRestaurantRef = useRef(null);
+  const assistantRestaurantRef = useRef(null);
   useEffect(() => {
     const current = activeRestaurantContext?.subdomain || null;
     if (deliveryRestaurantRef.current && current && deliveryRestaurantRef.current !== current) {
@@ -531,6 +602,35 @@ function App({ authenticatedUser, onSignOut }) {
     }
     if (current) deliveryRestaurantRef.current = current;
   }, [activeRestaurantContext?.subdomain]);
+  useEffect(() => {
+    const current = activeRestaurantContext?.subdomain || null;
+    if (!current || !activeRestaurantContext?.name || !restaurantMetadata) {
+      return undefined;
+    }
+    const previous = assistantRestaurantRef.current;
+    const switched = Boolean(previous && previous !== current);
+    if (!previous || switched) {
+      setMessages([
+        {
+          role: "assistant",
+          content: buildAssistantGreeting(
+            activeRestaurantContext.name,
+            restaurantMetadata,
+            { switched },
+          ),
+        },
+      ]);
+      setInput("");
+      assistantRestaurantRef.current = current;
+    }
+    return undefined;
+  }, [
+    activeRestaurantContext?.subdomain,
+    activeRestaurantContext?.name,
+    restaurantMetadata?.subdomain,
+    restaurantMetadata?.listing_type,
+    restaurantMetadata?.item_count,
+  ]);
   const cartRestaurantSubdomain = activeRestaurantContext?.subdomain;
   const cartForActiveRestaurant = useMemo(
     () => cartRestaurantSubdomain
@@ -576,11 +676,25 @@ function App({ authenticatedUser, onSignOut }) {
       const category = getMenuItemCategory(item);
       const matchesCategory =
         selectedCategory === "All" || category === selectedCategory;
+      const haystack = [
+        item.title,
+        item.name,
+        item.description,
+        category,
+        item.brand,
+        item.cuisine,
+        ...(Array.isArray(item.tags) ? item.tags : []),
+        ...(Array.isArray(item.labels) ? item.labels : []),
+        ...(Array.isArray(item.ingredients) ? item.ingredients : []),
+        ...(Array.isArray(item.search_terms) ? item.search_terms : []),
+      ]
+        .filter(Boolean)
+        .map((value) => String(value).toLowerCase());
       const matchesSearch =
         !query ||
-        [item.title, item.description, category, ...(Array.isArray(item.tags) ? item.tags : []), ...(Array.isArray(item.labels) ? item.labels : [])]
-          .filter(Boolean)
-          .some((value) => String(value).toLowerCase().includes(query));
+        query.split(/\s+/).every((token) =>
+          haystack.some((value) => value.includes(token)),
+        );
       return matchesCategory && matchesSearch;
     });
   }, [menu, searchQuery, selectedCategory]);
@@ -667,8 +781,12 @@ function App({ authenticatedUser, onSignOut }) {
       Object.entries(restaurantRequest).forEach(([key, value]) => {
         if (value !== "" && value !== null && value !== undefined) params.set(key, String(value));
       });
+      // Customer Restaurants tab must never list grocery/supermarket/convenience tenants.
+      params.set("business_type", "restaurant");
     } else {
       params.set("sort", "name");
+      // Home discovery is restaurant-first; grocery listings are loaded separately.
+      params.set("business_type", "restaurant");
     }
     params.set("limit", String(limit));
     if (route.page === "home") params.set("offset", "0");
@@ -677,33 +795,93 @@ function App({ authenticatedUser, onSignOut }) {
         const responses = await Promise.all([
           fetchWithTimeout(`${MENU_API}/restaurants?${params.toString()}`),
           ...(route.page === "home"
-            ? [fetchWithTimeout(`${MENU_API}/restaurants?sort=rating&offset=0&limit=3`)]
+            ? [
+                fetchWithTimeout(`${MENU_API}/restaurants?sort=rating&offset=0&limit=3&business_type=restaurant`),
+                fetchWithTimeout(`${MENU_API}/restaurants?sort=name&offset=0&limit=24&business_type=grocery`),
+              ]
             : []),
         ]);
         if (!responses[0].ok) throw new Error("Restaurant listing is unavailable.");
         const data = await responses[0].json();
         if (!Array.isArray(data?.restaurants) || !Number.isInteger(data?.total)) throw new Error("Restaurant listing could not be verified.");
         let ratedRestaurants = [];
+        let groceryListings = [];
         if (route.page === "home") {
           if (!responses[1].ok) throw new Error("Restaurant ratings are unavailable.");
           const ratedData = await responses[1].json();
           if (!Array.isArray(ratedData?.restaurants)) throw new Error("Restaurant ratings could not be verified.");
           ratedRestaurants = ratedData.restaurants;
+              if (responses[2]?.ok) {
+            const groceryData = await responses[2].json();
+            if (Array.isArray(groceryData?.restaurants)) {
+              const seenNames = new Set();
+              const preferred = [...groceryData.restaurants].sort((left, right) => {
+                const leftManual = String(left.subdomain || "").startsWith("manual-") ? 0 : 1;
+                const rightManual = String(right.subdomain || "").startsWith("manual-") ? 0 : 1;
+                return leftManual - rightManual || String(left.name || "").localeCompare(String(right.name || ""));
+              });
+              groceryListings = preferred.filter((entry) => {
+                const key = String(entry?.name || entry?.subdomain || "").toLowerCase();
+                if (!key || seenNames.has(key)) return false;
+                seenNames.add(key);
+                return true;
+              });
+            }
+          }
+        }
+        let groceryProducts = [];
+        if (route.page === "home" && groceryListings.length) {
+          const productResponses = await Promise.all(
+            groceryListings.slice(0, 3).map((entry) =>
+              fetchWithTimeout(
+                `${MENU_API}/products?subdomain=${encodeURIComponent(entry.subdomain)}&available_only=false`,
+              ).catch(() => null),
+            ),
+          );
+          const seenProductKeys = new Set();
+          for (const response of productResponses) {
+            if (!response?.ok) continue;
+            const payload = await response.json().catch(() => null);
+            for (const item of payload?.products || []) {
+              const key = `${item.subdomain}:${item.id}`;
+              if (seenProductKeys.has(key)) continue;
+              seenProductKeys.add(key);
+              groceryProducts.push(item);
+              if (groceryProducts.length >= 8) break;
+            }
+            if (groceryProducts.length >= 8) break;
+          }
         }
         if (active) {
-          setRestaurants(data.restaurants);
-          setRestaurantsTotal(data.total);
+          // Defense in depth: customer restaurant discovery never renders grocery tenants.
+          const restaurantRows = (data.restaurants || []).filter(
+            (entry) =>
+              String(entry?.business_type || "restaurant").toLowerCase() ===
+              "restaurant",
+          );
+          const leakedGroceryCount =
+            (data.restaurants || []).length - restaurantRows.length;
+          setRestaurants(restaurantRows);
+          setRestaurantsTotal(Math.max(0, Number(data.total) - leakedGroceryCount));
           setRestaurantFacets({
             cities: Array.isArray(data.facets?.cities) ? data.facets.cities : [],
             cuisines: Array.isArray(data.facets?.cuisines) ? data.facets.cuisines : [],
             localities: Array.isArray(data.facets?.localities) ? data.facets.localities : [],
           });
-          if (route.page === "home") setTopRatedRestaurants(ratedRestaurants);
+          if (route.page === "home") {
+            setTopRatedRestaurants(ratedRestaurants);
+            setHomeGroceryListings(groceryListings);
+            setHomeGroceryProducts(groceryProducts);
+          }
         }
       } catch {
         if (active) {
           setRestaurants([]);
-          if (route.page === "home") setTopRatedRestaurants([]);
+          if (route.page === "home") {
+            setTopRatedRestaurants([]);
+            setHomeGroceryListings([]);
+            setHomeGroceryProducts([]);
+          }
           setRestaurantsErrorState({ key: fetchKey, message: "Could not load restaurants. Please try again." });
         }
       } finally {
@@ -858,16 +1036,29 @@ function App({ authenticatedUser, onSignOut }) {
         // In-memory verified menu identity remains available for this page load.
       }
 
-      if (!data.items.length && data.listing_type !== "demo") {
-        setMenuError("The restaurant returned an empty menu.");
-      }
+      // Successful empty catalogs (including demo discovery listings) are not API failures.
+      // MenuPage renders an honest empty/demo state from restaurantMetadata + items.
 
       return restaurantName.trim();
-    } catch {
+    } catch (error) {
       console.warn("Restaurant menu verification failed.");
       setMenu([]);
       setRestaurantMetadata(null);
-      setMenuError("Could not verify the restaurant menu. Please try again later.");
+      const detail =
+        error instanceof Error && error.message
+          ? error.message
+          : "Could not verify the restaurant menu. Please try again later.";
+      // Keep timeout/network wording distinct from an empty catalog success path.
+      setMenuError(
+        /timed out/i.test(detail)
+          ? "The menu request timed out. Please try again."
+          : /failed to fetch|networkerror|load failed/i.test(detail)
+            ? "The menu service could not be reached. Please try again."
+            : detail === "Menu request failed." ||
+                detail === "Menu identity or contents could not be verified."
+              ? "Could not verify the restaurant menu. Please try again later."
+              : detail,
+      );
       return null;
     } finally {
       setLoadingMenu(false);
@@ -1017,11 +1208,16 @@ function App({ authenticatedUser, onSignOut }) {
   }
 
   function handleMenuAdd(item) {
-    if (getItemVariations(item).length) {
+    const variations = getItemVariations(item);
+    // Only force the detail picker when the customer must choose among options.
+    if (variations.length > 1) {
       openItemDetails(item);
       return;
     }
-    return addToCart(item);
+    const selectedItem = variations.length === 1
+      ? { ...item, variation: variations[0] }
+      : item;
+    return addToCart(selectedItem);
   }
 
   async function addFromDetails(item, quantity) {
@@ -1032,7 +1228,11 @@ function App({ authenticatedUser, onSignOut }) {
       ? { ...item, variation: itemVariation }
       : item;
     const added = await addToCart(selectedItem, quantity);
-    if (added) navigate("/cart");
+    // Stay on the dish page when more units can still be added so customers can
+    // keep increasing quantity without bouncing through the cart each time.
+    if (added && getRemainingCartQuantity(selectedItem) < 1) {
+      navigate("/cart");
+    }
   }
 
   async function addToCart(item, quantity = 1) {
@@ -1765,6 +1965,86 @@ function App({ authenticatedUser, onSignOut }) {
     sessionStorage.removeItem(`food_agent_loyalty_points:${sessionId}`);
   }
 
+  async function reorderFromHistory(orderId) {
+    if (!orderId || reorderingOrderId === orderId) {
+      return false;
+    }
+
+    try {
+      setOrderActionError("");
+      setReorderingOrderId(orderId);
+
+      const response = await apiRequest(
+        `/api/orders/${encodeURIComponent(orderId)}/reorder`,
+        { method: "POST" },
+      );
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        const detail =
+          typeof data?.detail === "string"
+            ? data.detail
+            : data?.detail?.message;
+        throw new Error(
+          detail ||
+            "Those items could not be reordered from the current menu. Please review the menu and try again.",
+        );
+      }
+
+      if (!data?.success || !data?.cart) {
+        throw new Error(
+          "The reorder service did not confirm your cart update. No payment was started.",
+        );
+      }
+
+      const subdomain =
+        typeof data.subdomain === "string" ? data.subdomain.trim() : "";
+      const restaurantName =
+        typeof data.restaurant_name === "string"
+          ? data.restaurant_name.trim()
+          : "";
+      if (!subdomain) {
+        throw new Error(
+          "The reorder restaurant identity could not be verified. Your cart was not changed.",
+        );
+      }
+
+      const updatedCart = normalizeCartLines(data.cart, subdomain);
+      if (!updatedCart) {
+        throw new Error(
+          "The reordered cart response was invalid. No payment was started.",
+        );
+      }
+
+      setCart(updatedCart);
+      if (restaurantName) {
+        setRestaurant(restaurantName);
+      }
+      try {
+        localStorage.setItem(SELECTED_RESTAURANT_STORAGE_KEY, subdomain);
+      } catch {
+        // In-memory cart still uses the verified subdomain for this session.
+      }
+      await loadMenu(subdomain);
+      setCartNotice({
+        kind: "info",
+        message:
+          "Your previous items were added using today's menu and prices. Review your cart before checkout.",
+      });
+      navigate("/cart");
+      return true;
+    } catch (error) {
+      console.warn("Order reorder request failed.");
+      setOrderActionError(
+        error.message ||
+          "Those items could not be reordered. Please try again.",
+      );
+      return false;
+    } finally {
+      setReorderingOrderId(null);
+    }
+  }
+
   async function cancelOrder(targetOrder = order) {
     if (!targetOrder || cancellingOrderId === targetOrder.order_id) {
       return;
@@ -1774,7 +2054,7 @@ function App({ authenticatedUser, onSignOut }) {
       setOrderActionError("");
       setCancellingOrderId(targetOrder.order_id);
 
-      const response = await fetchWithTimeout(
+      const response = await apiRequest(
         `/api/cart/orders/${encodeURIComponent(targetOrder.order_id)}`,
         {
           method: "DELETE",
@@ -1782,10 +2062,16 @@ function App({ authenticatedUser, onSignOut }) {
       );
 
       const data =
-        await response.json();
+        await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error("I couldn't cancel the order. Please try again.");
+        const detail =
+          typeof data?.detail === "string"
+            ? data.detail
+            : data?.detail?.message;
+        throw new Error(
+          detail || "I couldn't cancel the order. Please try again.",
+        );
       }
 
       if (
@@ -1840,10 +2126,10 @@ function App({ authenticatedUser, onSignOut }) {
   let pageContent;
   switch (route.page) {
     case "home":
-      pageContent = <HomePage restaurant={restaurant} menu={menu} loading={loadingMenu} error={menuError} searchQuery={searchQuery} setSearchQuery={setSearchQuery} categories={categories} selectedCategory={selectedCategory} onCategory={setSelectedCategory} navigate={navigate} onDetails={openItemDetails} onAdd={handleMenuAdd} cartUpdating={cartUpdating} discoveryRestaurants={restaurants} topRatedRestaurants={topRatedRestaurants} discoveryFacets={restaurantFacets} discoveryLoading={restaurantsLoading} discoveryError={restaurantsError} onDiscoveryRetry={() => setRestaurantsReloadKey((value) => value + 1)} onCuisineSelect={(cuisine) => { setRestaurantRequest({ q: "", city: "", cuisine, locality: "", delivery: "all", diet: "all", menu_price: "all", min_rating: "", sort: "name", offset: 0 }); navigate("/restaurants"); }} />;
+      pageContent = <HomePage restaurant={restaurant} restaurantMetadata={restaurantMetadata} menu={menu} loading={loadingMenu} error={menuError} searchQuery={searchQuery} setSearchQuery={setSearchQuery} categories={categories} selectedCategory={selectedCategory} onCategory={setSelectedCategory} navigate={navigate} onDetails={openItemDetails} onAdd={handleMenuAdd} cartUpdating={cartUpdating} discoveryRestaurants={restaurants} topRatedRestaurants={topRatedRestaurants} groceryListings={homeGroceryListings} groceryProducts={homeGroceryProducts} discoveryFacets={restaurantFacets} discoveryLoading={restaurantsLoading} discoveryError={restaurantsError} onDiscoveryRetry={() => setRestaurantsReloadKey((value) => value + 1)} activeSubdomain={activeRestaurantSubdomain || getSavedRestaurantSubdomain()} deliveryAddress={deliveryAddressPreview} menuApiBase={MENU_API} onCuisineSelect={(cuisine) => { setRestaurantRequest({ q: "", city: "", cuisine, locality: "", delivery: "all", diet: "all", menu_price: "all", min_rating: "", sort: "name", offset: 0 }); navigate("/restaurants"); }} />;
       break;
     case "menu":
-      pageContent = <MenuPage restaurant={restaurant} items={sortedMenu} loading={loadingMenu} error={menuError} searchQuery={searchQuery} setSearchQuery={setSearchQuery} categories={categories} selectedCategory={selectedCategory} onCategory={setSelectedCategory} onDetails={openItemDetails} onAdd={handleMenuAdd} onRetry={loadMenu} sortOrder={sortOrder} setSortOrder={setSortOrder} cartUpdating={cartUpdating} />;
+      pageContent = <MenuPage restaurant={restaurant} restaurantMetadata={restaurantMetadata} items={sortedMenu} loading={loadingMenu} error={menuError} searchQuery={searchQuery} setSearchQuery={setSearchQuery} categories={categories} selectedCategory={selectedCategory} onCategory={setSelectedCategory} onDetails={openItemDetails} onAdd={handleMenuAdd} onRetry={() => loadMenu(getSavedRestaurantSubdomain())} sortOrder={sortOrder} setSortOrder={setSortOrder} cartUpdating={cartUpdating} navigate={navigate} />;
       break;
     case "restaurants":
       pageContent = <RestaurantsPage restaurants={restaurants} total={restaurantsTotal} offset={restaurantRequest.offset} facets={restaurantFacets} loading={restaurantsLoading} error={restaurantsError} navigate={navigate} onParamsChange={updateRestaurantRequest} initialRequest={restaurantRequest} onRetry={() => setRestaurantsReloadKey((value) => value + 1)} favoriteSubdomains={favorites.map((favorite) => favorite.subdomain)} onToggleFavorite={toggleFavorite} favoritePending={favoritePending} favoriteLoading={favoritesLoading} />;
@@ -1864,22 +2150,22 @@ function App({ authenticatedUser, onSignOut }) {
       pageContent = <CheckoutPage cart={cartForActiveRestaurant} subtotal={subtotal} placing={placingOrder} cartUpdating={cartUpdating} cartLoading={cartLoading} error={checkoutError} onPlaceOrder={placeOrder} navigate={navigate} storageKey={`food_agent_delivery_address:${sessionId}`} couponCode={appliedCoupon} couponPreview={couponPreview} couponError={couponError} onApplyCoupon={applyCoupon} onRemoveCoupon={removeCoupon} loyaltyPoints={appliedLoyaltyPoints} loyaltyError={loyaltyError} onApplyLoyaltyPoints={applyLoyaltyPoints} onRemoveLoyaltyPoints={removeLoyaltyPoints} />;
       break;
     case "orders":
-      pageContent = <OrdersPage navigate={navigate} onReorder={(orderId) => { void sendMessage(null, `Reorder order ${orderId}`); navigate("/assistant"); }} onCancel={cancelOrder} cancellingId={cancellingOrderId} actionError={orderActionError} />;
+      pageContent = <OrdersPage navigate={navigate} onReorder={(orderId) => { void reorderFromHistory(orderId); }} onCancel={cancelOrder} cancellingId={cancellingOrderId} reorderingId={reorderingOrderId} actionError={orderActionError} />;
       break;
     case "order-detail":
       pageContent = <OrderConfirmationPage order={detailOrder} loading={detailOrderLoading} error={detailOrderError} navigate={navigate} onCancel={cancelOrder} cancelling={cancellingOrderId === route.orderId} actionError={orderActionError} deliveryTracking={deliveryTracking} trackingLoading={trackingLoading} trackingError={trackingError} onRefreshTracking={refreshDeliveryTracking} onOrderRefresh={refreshOrderDetail} payment={paymentDetails} paymentLoading={paymentBusy} paymentError={paymentMessage} onStartPayment={() => startOrderPayment(route.orderId)} onTestPayment={(success) => completeSandboxPayment(route.orderId, success)} />;
       break;
     case "assistant":
-      pageContent = <AssistantPage restaurant={restaurant} messages={messages} input={input} setInput={setInput} sending={sending} onSend={sendMessage} deliveryAddressRequest={deliveryAddressRequest} deliveryAddressDraft={deliveryAddressDraft} deliveryAddressError={deliveryAddressError} onSaveDeliveryAddress={saveChatDeliveryAddress} deliveryOrderReview={deliveryOrderReview} onEditDeliveryAddress={() => { setDeliveryAddressRequest({ missing_fields: [] }); setDeliveryAddressDraft(deliveryOrderReview?.delivery_address || {}); setDeliveryOrderReview(null); }} onConfirmDeliveryOrder={() => void sendMessage(null, "yes")} onCancelCheckout={() => void cancelChatCheckout()} />;
+      pageContent = <AssistantPage restaurant={restaurant} restaurantMetadata={restaurantMetadata} messages={messages} input={input} setInput={setInput} sending={sending} onSend={sendMessage} deliveryAddressRequest={deliveryAddressRequest} deliveryAddressDraft={deliveryAddressDraft} deliveryAddressError={deliveryAddressError} onSaveDeliveryAddress={saveChatDeliveryAddress} deliveryOrderReview={deliveryOrderReview} onEditDeliveryAddress={() => { setDeliveryAddressRequest({ missing_fields: [] }); setDeliveryAddressDraft(deliveryOrderReview?.delivery_address || {}); setDeliveryOrderReview(null); }} onConfirmDeliveryOrder={() => void sendMessage(null, "yes")} onCancelCheckout={() => void cancelChatCheckout()} />;
       break;
     case "profile":
       pageContent = <ProfilePage user={authenticatedUser} onSignOut={onSignOut} />;
       break;
     case "notifications":
-      pageContent = <CustomerNotificationsPage />;
+      pageContent = <CustomerNotificationsPage navigate={navigate} onUnreadChange={setNotificationUnread} />;
       break;
     case "support":
-      pageContent = <CustomerSupportPage />;
+      pageContent = <CustomerSupportPage navigate={navigate} />;
       break;
     case "restaurant-operations":
       pageContent = <RestaurantOperationsPage user={authenticatedUser} />;
@@ -1911,7 +2197,7 @@ function App({ authenticatedUser, onSignOut }) {
 
   return (
     <div className="app" id="top">
-      <GlobalNavigation path={path} navigate={navigate} restaurant={restaurant} cartCount={cartItemCount} user={authenticatedUser} onSignOut={onSignOut} />
+      <GlobalNavigation path={path} navigate={navigate} restaurant={restaurant} cartCount={cartItemCount} notificationUnread={notificationUnread} user={authenticatedUser} onSignOut={onSignOut} />
       {favoritesError && <div className="cart-toast cart-toast--error" role="alert"><span>{favoritesError}</span><button type="button" className="cart-toast-dismiss" aria-label="Dismiss favorites message" onClick={() => setFavoritesError("")}>×</button></div>}
       {cartNotice && <div className={`cart-toast cart-toast--${cartNotice.kind}`} role={cartNotice.kind === "error" ? "alert" : "status"} aria-live={cartNotice.kind === "error" ? "assertive" : "polite"}><span>{cartNotice.message}</span>{cartNotice.canRefresh && <button type="button" className="cart-toast-action" onClick={async () => { const refreshed = await syncCartFromAI(sessionId, activeRestaurantContext?.name, activeRestaurantContext?.subdomain); if (refreshed) setCartNotice({ kind: "success", message: "Your saved cart is up to date." }); }}>Refresh cart</button>}<button type="button" className="cart-toast-dismiss" aria-label="Dismiss cart message" onClick={() => setCartNotice(null)}>×</button></div>}
       <main className="page-shell routed-page-shell"><div className="routed-page-content" key={path}>{pageContent}</div></main>

@@ -1,11 +1,13 @@
 import { useEffect, useRef } from "react";
 import {
+  Bell,
   Bot,
   Bike,
   BriefcaseBusiness,
   ClipboardList,
   Heart,
   Home,
+  LifeBuoy,
   LogOut,
   ShoppingBag,
   ShoppingCart,
@@ -23,8 +25,8 @@ const links = [
   { to: "/menu", label: "Explore", icon: Utensils },
   { to: "/assistant", label: "FoodAI", icon: Bot },
   { to: "/orders", label: "My Orders", icon: ClipboardList },
-  { to: "/notifications", label: "Notifications", icon: ClipboardList },
-  { to: "/support", label: "Support", icon: ClipboardList },
+  { to: "/notifications", label: "Notifications", icon: Bell },
+  { to: "/support", label: "Support", icon: LifeBuoy },
   { to: "/profile", label: "Profile", icon: UserRound },
 ];
 
@@ -36,8 +38,18 @@ function isActive(path, to) {
   return path === to;
 }
 
-export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, onSignOut }) {
+export function GlobalNavigation({
+  path,
+  navigate,
+  restaurant,
+  cartCount,
+  notificationUnread = 0,
+  user,
+  onSignOut,
+}) {
   const userLabel = user?.email || user?.phone || "My account";
+  const unreadLabel =
+    notificationUnread > 99 ? "99+" : String(Math.max(0, Number(notificationUnread) || 0));
   const roles = Array.isArray(user?.roles) ? user.roles : [];
   const operationsLinks = [
     roles.some((entry) => ["restaurant_partner", "restaurant_owner", "restaurant_manager", "restaurant_menu_editor", "restaurant_analyst"].includes(entry.role))
@@ -105,8 +117,16 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
               navigate={navigate}
               className={isActive(path, to) ? "is-active" : ""}
               aria-current={isActive(path, to) ? "page" : undefined}
+              aria-label={
+                to === "/notifications" && notificationUnread > 0
+                  ? `Notifications, ${unreadLabel} unread`
+                  : undefined
+              }
             >
               {label}
+              {to === "/notifications" && notificationUnread > 0 && (
+                <b className="nav-unread-badge">{unreadLabel}</b>
+              )}
             </AppLink>
           ))}
         </nav>
@@ -134,21 +154,37 @@ export function GlobalNavigation({ path, navigate, restaurant, cartCount, user, 
       </header>
       <nav className="mobile-nav" aria-label="Mobile navigation">
         {[
-          ...links.slice(0, 3),
-          links[3],
+          ...links.slice(0, 4),
+          links.find((entry) => entry.to === "/orders"),
           { to: "/cart", label: "Cart", icon: ShoppingBag },
+          links.find((entry) => entry.to === "/notifications"),
+          links.find((entry) => entry.to === "/support"),
           { to: "/profile", label: "Profile", icon: UserRound },
           ...operationsLinks,
-        ].map(({ to, label, icon: Icon }) => (
+        ].filter(Boolean).map(({ to, label, icon: Icon }) => (
           <AppLink
             key={to}
             to={to}
             navigate={navigate}
             className={isActive(path, to) ? "is-active" : ""}
             aria-current={isActive(path, to) ? "page" : undefined}
-            aria-label={label === "Cart" ? `Cart, ${cartCount} items` : label}
+            aria-label={
+              to === "/cart"
+                ? `Cart, ${cartCount} items`
+                : to === "/notifications" && notificationUnread > 0
+                  ? `Notifications, ${unreadLabel} unread`
+                  : label
+            }
           >
-            <span className="mobile-nav-icon"><Icon size={18} />{label === "Cart" && cartCount > 0 && <i key={cartCount} className="cart-count-badge">{cartCount}</i>}</span>
+            <span className="mobile-nav-icon">
+              <Icon size={18} />
+              {label === "Cart" && cartCount > 0 && (
+                <i key={cartCount} className="cart-count-badge">{cartCount}</i>
+              )}
+              {to === "/notifications" && notificationUnread > 0 && (
+                <i className="cart-count-badge nav-unread-badge">{unreadLabel}</i>
+              )}
+            </span>
             <small>{label}</small>
           </AppLink>
         ))}

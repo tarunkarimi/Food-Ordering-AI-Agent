@@ -167,3 +167,18 @@ def test_preferences_reject_non_string_values():
     )
 
     assert response.status_code == 422
+
+
+def test_preferences_reject_oversized_values_without_server_error():
+    _, token = signup_and_login()
+
+    response = client.patch(
+        "/api/preferences",
+        headers=auth_headers(token),
+        json={
+            "cuisine_preference": "X" * 200,
+        },
+    )
+
+    assert response.status_code == 422
+    assert "Internal Server Error" not in response.text

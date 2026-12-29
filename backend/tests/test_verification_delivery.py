@@ -13,12 +13,15 @@ from src.api.routes import auth
 from src.api.routes.auth import SignupRequest
 from src.configs.config import config
 from src.db.models import User, UserVerificationCode
+from src.services.local_otp_mailbox import peek_local_otp
 from src.services.verification import deliver_verification_code
 
 
 @pytest.fixture(autouse=True)
 def disable_real_delivery(monkeypatch):
     monkeypatch.setattr(config, "LOCAL_OTP_LOGGING", False)
+    monkeypatch.setattr(config, "OTP_LOCAL_DELIVERY", False)
+    monkeypatch.setattr(config, "APP_ENV", "development")
     for name in (
         "SMTP_HOST",
         "SMTP_USERNAME",
@@ -32,6 +35,10 @@ def disable_real_delivery(monkeypatch):
     monkeypatch.setattr(config, "SMTP_PORT", 465)
     monkeypatch.delenv("OTP_DEV_FALLBACK", raising=False)
     monkeypatch.delenv("LOCAL_OTP_LOGGING", raising=False)
+    monkeypatch.delenv("OTP_LOCAL_DELIVERY", raising=False)
+    from src.services.local_otp_mailbox import clear_local_otp_mailbox
+
+    clear_local_otp_mailbox()
 
 
 @pytest.mark.parametrize("channel", ["email", "phone"])
@@ -60,6 +67,73 @@ def test_local_otp_opt_in_never_logs_the_code(channel, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "654321" not in captured.out
     assert "654321" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("channel", "destination"),
+    [
+        ("email", "synthetic@example.test"),
+        ("phone", "+15555550123"),
+    ],
+)
+def test_local_otp_mailbox_stores_code_without_logging(
+    channel, destination, monkeypatch, capsys, caplog
+):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(config, "OTP_LOCAL_DELIVERY", True)
+    monkeypatch.setattr(config, "APP_ENV", "development")
+    deliver_verification_code(
+        channel=channel,
+        destination=destination,
+        code="654321",
+        purpose="signup",
+    )
+    stored = peek_local_otp(channel=channel, destination=destination)
+    assert stored is not None
+    assert stored.code == "654321"
+    assert stored.purpose == "signup"
+    captured = capsys.readouterr()
+    assert "654321" not in captured.out
+    assert "654321" not in captured.err
+    assert "654321" not in caplog.text
+    assert "otp_local_mailbox_stored" in caplog.text
+
+
+def test_local_otp_mailbox_disabled_in_production_env(monkeypatch):
+    monkeypatch.setattr(config, "OTP_LOCAL_DELIVERY", True)
+    monkeypatch.setattr(config, "APP_ENV", "production")
+    with pytest.raises(RuntimeError, match="not configured"):
+        deliver_verification_code(
+            channel="email",
+            destination="synthetic@example.test",
+            code="654321",
+            purpose="signup",
+        )
+    assert peek_local_otp(channel="email", destination="synthetic@example.test") is None
+
+
+def test_local_otp_delivery_is_preferred_over_configured_smtp(monkeypatch):
+    monkeypatch.setattr(config, "OTP_LOCAL_DELIVERY", True)
+    monkeypatch.setattr(config, "APP_ENV", "development")
+    _configure_synthetic_smtp(monkeypatch)
+    server = Mock()
+    server.ehlo.return_value = (250, b"synthetic greeting")
+    server.send_message.return_value = {}
+
+    with patch("src.services.verification.smtplib.SMTP_SSL", return_value=server):
+        deliver_verification_code(
+            channel="email",
+            destination="customer@example.test",
+            code="123456",
+            purpose="signup",
+        )
+
+    server.send_message.assert_not_called()
+    stored = peek_local_otp(channel="email", destination="customer@example.test")
+    assert stored is not None
+    assert stored.code == "123456"
 
 
 @pytest.mark.parametrize(

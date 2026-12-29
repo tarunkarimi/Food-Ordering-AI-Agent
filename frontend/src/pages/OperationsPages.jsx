@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { apiRequest } from "../auth/auth";
 import { OrderStatus } from "./CustomerPages";
+import { ExpandableText } from "./CustomerOperationsPages";
 
 function messageFrom(data, fallback) {
   const detail = data?.detail;
@@ -345,19 +346,118 @@ export function AdministratorOperationsPage() {
     } catch (cause) { setError(cause.message || "Administrator operations are unavailable."); }
   }, []);
   useEffect(() => { const timer = setTimeout(() => { void load(); }, 0); return () => clearTimeout(timer); }, [load]);
-  async function resolve(item, status) {
-    const notes = window.prompt("Resolution notes (required):", item.resolution_notes || "");
-    if (!notes?.trim()) return;
-    try {
-      const result = await requestJson(`/api/support/admin/${encodeURIComponent(item.id)}`, { method: "PATCH", body: JSON.stringify({ status, resolution_notes: notes.trim() }) });
-      setSupport((items) => items.map((current) => current.id === item.id ? { ...current, ...result.request } : current));
+  const [supportNotice, setSupportNotice] = useState("");
+  const statusLabel = { open: "Submitted", in_review: "In progress", resolved: "Resolved", closed: "Closed" };
+  const nextLabel = { in_review: "In progress", resolved: "Resolved", closed: "Closed" };
+
+  async function updateSupportStatus(item, status) {
+    setSupportNotice("");
+    setError("");
+    const label = nextLabel[status] || statusLabel[status] || status;
+    const notes = window.prompt(
+      `Status update → ${label}\n\nEnter the customer-visible response for this status change (required). Cancel to abort without changing status.`,
+      item.resolution_notes || "",
+    );
+    if (notes === null) {
+      setSupportNotice("Status update canceled. No changes were saved.");
+      return;
     }
-    catch (cause) { setError(cause.message || "Support request could not be updated."); }
+    if (!notes.trim() || notes.trim().length < 3) {
+      setError("A customer-visible response of at least 3 characters is required for status updates.");
+      return;
+    }
+    try {
+      const result = await requestJson(`/api/support/admin/${encodeURIComponent(item.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status, resolution_notes: notes.trim() }),
+      });
+      setSupport((items) => items.map((current) => (current.id === item.id ? { ...current, ...result.request } : current)));
+      setSupportNotice(`Status updated to ${label}.`);
+    } catch (cause) {
+      setError(cause.message || "Support request could not be updated.");
+    }
   }
+
+  async function addInternalNote(item) {
+    setSupportNotice("");
+    setError("");
+    const note = window.prompt(
+      `Internal note (admin only)\n\nThis does not change status (${statusLabel[item.status] || item.status}) and is never shown to the customer. Cancel to abort.`,
+      "",
+    );
+    if (note === null) {
+      setSupportNotice("Internal note canceled. No changes were saved.");
+      return;
+    }
+    if (!note.trim()) {
+      setError("Internal note was empty. Nothing was saved.");
+      return;
+    }
+    try {
+      const result = await requestJson(`/api/support/admin/${encodeURIComponent(item.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ internal_note: note.trim() }),
+      });
+      setSupport((items) => items.map((current) => (current.id === item.id ? { ...current, ...result.request } : current)));
+      setSupportNotice("Internal note saved. Status unchanged.");
+    } catch (cause) {
+      setError(cause.message || "Internal note could not be saved.");
+    }
+  }
+
   return <section className="ops-page"><OperationsHeading kicker="ADMINISTRATION" title="Platform operations" description="Review persisted orders, delivery activity, support workload, and notification delivery health." onRefresh={load} loading={!data} /><ErrorNotice error={error}/>
+    {supportNotice && <p className="support-notice" role="status">{supportNotice}</p>}
     {data && <><div className="ops-metrics">{Object.entries(data.stats || {}).filter(([, value]) => typeof value === "number").map(([key, value]) => <article key={key}><strong>{value}</strong><span>{key.replaceAll("_", " ")}</span></article>)}<article><strong>{data.delivery.length}</strong><span>Delivery partners</span></article><article><strong>{support.filter((item) => ["open", "in_review"].includes(item.status)).length}</strong><span>Open support requests</span></article></div><h2>Recent platform orders</h2>{data.orders.map((order) => <article className="ops-order-card" key={order.order_id}><strong>{order.order_id}</strong><p>{order.restaurant_name} · {order.status} · ₹{Number(order.final_total || 0).toFixed(2)}</p></article>)}</>}
     {health && <section className="ops-order-card"><h2>Notification delivery</h2><p>Pending {health.pending} · Sent {health.sent} · Failed {health.failed} · Skipped {health.skipped}</p></section>}
-    <h2>Customer support queue</h2>{support.map((item) => <article className="ops-order-card" key={item.id}><p className="eyebrow">{item.customer_reference} · {item.status} · {item.category}</p><h3>{item.subject}</h3><p>{item.description}</p><p>{item.order_id ? `Order ${item.order_id}` : "Account request"}</p>{item.resolution_notes && <p>Resolution: {item.resolution_notes}</p>}{(item.history || []).map((event, index) => <p key={`${event.created_at}-${index}`}>{event.action}: {event.from_status || "new"} → {event.to_status} · {event.note}</p>)}<button className="primary-action" onClick={() => resolve(item, "in_review")}>Review</button><button className="secondary-action" onClick={() => resolve(item, "resolved")}>Resolve</button></article>)}
+    <h2>Customer support queue</h2>
+    {support.map((item) => (
+      <article className="ops-order-card support-admin-card" key={item.id}>
+        <p className="eyebrow">{item.customer_reference} · {statusLabel[item.status] || item.status} · {item.category?.replaceAll("_", " ")}</p>
+        <h3 className="support-admin-subject">{item.subject}</h3>
+        <ExpandableText text={item.description} className="support-admin-description" />
+        <p>{item.order_id ? `Order ${item.order_id}` : "Account request"}</p>
+        {item.resolution_notes && (
+          <div className="support-resolution">
+            <strong>Customer response:</strong>
+            <ExpandableText text={item.resolution_notes} />
+          </div>
+        )}
+        <div className="support-admin-history">
+          {(item.history || []).map((event, index) => (
+            <p key={`${event.created_at}-${index}`}>
+              {event.action}: {event.from_status || "new"} → {event.to_status}
+              {event.note ? ` · ${event.note}` : ""}
+              {event.actor_role ? ` (${event.actor_role})` : ""}
+            </p>
+          ))}
+        </div>
+        <div className="ops-order-actions">
+          {item.status === "open" && (
+            <button className="primary-action" type="button" onClick={() => void updateSupportStatus(item, "in_review")}>
+              Mark in progress
+            </button>
+          )}
+          {["open", "in_review"].includes(item.status) && (
+            <button className="secondary-action" type="button" onClick={() => void updateSupportStatus(item, "resolved")}>
+              Resolve
+            </button>
+          )}
+          {item.status === "resolved" && (
+            <button className="secondary-action" type="button" onClick={() => void updateSupportStatus(item, "closed")}>
+              Close
+            </button>
+          )}
+          {item.status === "closed" && (
+            <button className="secondary-action" type="button" onClick={() => void updateSupportStatus(item, "in_review")}>
+              Reopen
+            </button>
+          )}
+          <button className="text-action" type="button" onClick={() => void addInternalNote(item)}>
+            Add internal note
+          </button>
+        </div>
+      </article>
+    ))}
     <p><a className="secondary-action" href="/ops/admin/financials">Payment, refund, and settlement operations</a></p>
   </section>;
 }

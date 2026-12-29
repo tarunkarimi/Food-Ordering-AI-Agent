@@ -2,6 +2,10 @@ import { spawnSync } from "node:child_process";
 import process from "node:process";
 import { resolve } from "node:path";
 import { expect, request, test } from "@playwright/test";
+import {
+  enableInternalCatalogForPage,
+  getInternalCatalog,
+} from "./helpers/internalCatalog.js";
 
 const backendDirectory = resolve(process.cwd(), "..", "backend");
 const python = resolve(backendDirectory, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
@@ -97,13 +101,26 @@ test("authenticated live grocery discovery, preference, checkout, and tracking e
     headers: { Authorization: `Bearer ${loginBody.access_token}` },
   });
   expect(clearedCart.status()).toBe(200);
-  const stores = await page.request.get("http://127.0.0.1:8002/restaurants?limit=100");
+  // Fixture tenants are hidden from ordinary customer discovery; authorized
+  // internal catalog access preserves the disposable grocery E2E workflow.
+  const publicMenu = await request.newContext({ baseURL: "http://127.0.0.1:8002" });
+  const publicStores = await publicMenu.get("/restaurants?limit=100");
+  expect(publicStores.status()).toBe(200);
+  expect(
+    (await publicStores.json()).restaurants.some((item) => item.subdomain === "grocery-027eb3c8dc"),
+  ).toBe(false);
+  await publicMenu.dispose();
+  await enableInternalCatalogForPage(page);
+  const stores = await getInternalCatalog(page.request, "/restaurants?limit=100&business_type=grocery");
   expect(stores.status()).toBe(200);
   const grocery = (await stores.json()).restaurants.find((item) =>
     item.subdomain === "grocery-027eb3c8dc" && item.cuisine_types?.includes("grocery")
   );
   expect(grocery).toBeTruthy();
-  const catalog = await page.request.get(`http://127.0.0.1:8002/restaurants/${encodeURIComponent(grocery.subdomain)}`);
+  const catalog = await getInternalCatalog(
+    page.request,
+    `/restaurants/${encodeURIComponent(grocery.subdomain)}`,
+  );
   expect(catalog.status()).toBe(200);
   const catalogBody = await catalog.json();
   // The disposable fixture keeps its first product at zero tracked stock so
@@ -130,7 +147,10 @@ test("authenticated live grocery discovery, preference, checkout, and tracking e
   }
   await api.dispose();
 
-  const stockedCatalogResponse = await page.request.get(`http://127.0.0.1:8002/restaurants/${encodeURIComponent(grocery.subdomain)}`);
+  const stockedCatalogResponse = await getInternalCatalog(
+    page.request,
+    `/restaurants/${encodeURIComponent(grocery.subdomain)}`,
+  );
   expect(stockedCatalogResponse.status()).toBe(200);
   const stockedCatalog = await stockedCatalogResponse.json();
   const product = stockedCatalog.items.find((item) =>
@@ -308,8 +328,9 @@ test("authenticated failed grocery delivery is recovered to a replacement partne
   const storeLogin = await api.post("/api/auth/login", { data: batch12StoreCredentials() });
   expect(storeLogin.status()).toBe(200);
   const store = await storeLogin.json();
+  await enableInternalCatalogForPage(page);
   const grocery = "grocery-027eb3c8dc";
-  const catalogResponse = await page.request.get(`http://127.0.0.1:8002/restaurants/${grocery}`);
+  const catalogResponse = await getInternalCatalog(page.request, `/restaurants/${grocery}`);
   expect(catalogResponse.status()).toBe(200);
   const catalog = await catalogResponse.json();
   const stock = await api.get(`/api/partner/restaurants/${grocery}/inventory`, {
@@ -325,7 +346,7 @@ test("authenticated failed grocery delivery is recovered to a replacement partne
     });
     expect(adjustment.status()).toBe(200);
   }
-  const refreshedCatalog = await (await page.request.get(`http://127.0.0.1:8002/restaurants/${grocery}`)).json();
+  const refreshedCatalog = await (await getInternalCatalog(page.request, `/restaurants/${grocery}`)).json();
   const product = refreshedCatalog.items.find((item) => item.title === "Organic Pears" && item.available !== false);
   expect(product).toBeTruthy();
   const adminLogin = await page.request.post("http://127.0.0.1:8001/api/auth/login", { data: batch12AdminCredentials() });

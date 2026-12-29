@@ -31,6 +31,7 @@ def test_signup_with_missing_smtp_configuration_does_not_create_account(
     monkeypatch.setattr(config, "SMTP_USERNAME", None)
     monkeypatch.setattr(config, "SMTP_PASSWORD", None)
     monkeypatch.setattr(config, "SMTP_FROM", None)
+    monkeypatch.setattr(config, "OTP_LOCAL_DELIVERY", False)
 
     response = client.post(
         "/api/auth/signup",

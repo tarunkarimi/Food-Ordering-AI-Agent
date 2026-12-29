@@ -26,10 +26,18 @@ class PreferenceUpdate(BaseModel):
 
 
 def _serialize(row: CustomerNotification) -> dict[str, Any]:
-    return {"id": row.id, "order_id": row.order_id, "event_type": row.event_type,
-            "title": row.title, "body": row.body, "critical": row.critical,
-            "is_read": row.is_read, "created_at": row.created_at.isoformat(),
-            "read_at": row.read_at.isoformat() if row.read_at else None}
+    return {
+        "id": row.id,
+        "order_id": row.order_id,
+        "event_type": row.event_type,
+        "event_key": row.event_key,
+        "title": row.title,
+        "body": row.body,
+        "critical": row.critical,
+        "is_read": row.is_read,
+        "created_at": row.created_at.isoformat(),
+        "read_at": row.read_at.isoformat() if row.read_at else None,
+    }
 
 
 @router.get("")
@@ -43,9 +51,13 @@ def list_notifications(limit: int = Query(default=30, ge=1, le=100), offset: int
     if unread_only:
         query = query.where(CustomerNotification.is_read.is_(False))
     total = int(db.scalar(select(func.count()).select_from(query.subquery())) or 0)
-    unread = int(db.scalar(select(func.count()).select_from(CustomerNotification).where(
-        CustomerNotification.user_id == auth.user.id, CustomerNotification.is_read.is_(False)
-    )) or 0)
+    unread_query = select(func.count()).select_from(CustomerNotification).where(
+        CustomerNotification.user_id == auth.user.id,
+        CustomerNotification.is_read.is_(False),
+    )
+    if preference is not None and not preference.in_app_enabled:
+        unread_query = unread_query.where(CustomerNotification.critical.is_(True))
+    unread = int(db.scalar(unread_query) or 0)
     rows = db.scalars(query.order_by(CustomerNotification.created_at.desc(), CustomerNotification.id.desc()).limit(limit).offset(offset)).all()
     return {"notifications": [_serialize(row) for row in rows], "total": total, "unread": unread, "limit": limit, "offset": offset}
 

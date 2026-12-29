@@ -179,7 +179,11 @@ def update_order_history_status(
 
     previous_status = order.status
     order.status = status
-    if previous_status == "confirmed" and status == "cancelled":
+    if (
+        previous_status in {"confirmed", "payment_pending"}
+        and status == "cancelled"
+        and previous_status != status
+    ):
         db.add(
             OrderLifecycleEvent(
                 user_id=user_id,

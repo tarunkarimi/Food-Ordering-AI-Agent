@@ -46,6 +46,8 @@ EVENT_COPY: dict[str, tuple[str, str, bool]] = {
     "substitution_approved": ("Substitute approved", "Your replacement choice for order {order_id} was saved.", False),
     "substitution_rejected": ("Substitute declined", "The proposed replacement for order {order_id} was declined.", False),
     "order_changed": ("Order updated", "There is an update to order {order_id}.", False),
+    "support_created": ("Support request received", "We received your support request about {order_id}.", False),
+    "support_updated": ("Support request updated", "There is an update to your support request for {order_id}.", True),
 }
 
 

@@ -8,6 +8,7 @@
     "build": "vite build",
     "lint": "oxlint",
     "test:checkout-state": "node --test tests/checkoutState.test.js",
+    "test:order-status": "node --test tests/orderStatus.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

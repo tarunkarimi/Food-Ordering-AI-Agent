@@ -14,6 +14,14 @@ _PREFERENCE_FIELDS = (
     "notes",
 )
 
+_PREFERENCE_MAX_LENGTHS = {
+    "cuisine_preference": 100,
+    "spice_level": 32,
+    "dietary_preference": 100,
+    "meal_preference": 100,
+    "notes": 2000,
+}
+
 
 def _normalize_value(
     value: str | None,
@@ -30,6 +38,10 @@ def _normalize_value(
 
     if not normalized:
         raise ValueError(f"{field_name} cannot be blank.")
+
+    max_length = _PREFERENCE_MAX_LENGTHS.get(field_name)
+    if max_length is not None and len(normalized) > max_length:
+        raise ValueError(f"{field_name} must be at most {max_length} characters.")
 
     return normalized
 

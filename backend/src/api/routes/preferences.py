@@ -3,7 +3,7 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from sqlalchemy.orm import Session
 
@@ -21,11 +21,29 @@ router = APIRouter()
 class UserPreferencesUpdate(BaseModel):
     """Fields that can be updated on the authenticated user's preferences."""
 
-    cuisine_preference: str | None = None
-    spice_level: str | None = None
-    dietary_preference: str | None = None
-    meal_preference: str | None = None
-    notes: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    cuisine_preference: str | None = Field(default=None, max_length=100)
+    spice_level: str | None = Field(default=None, max_length=32)
+    dietary_preference: str | None = Field(default=None, max_length=100)
+    meal_preference: str | None = Field(default=None, max_length=100)
+    notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator(
+        "cuisine_preference",
+        "spice_level",
+        "dietary_preference",
+        "meal_preference",
+        "notes",
+        mode="before",
+    )
+    @classmethod
+    def coerce_optional_string(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value
+        raise ValueError("must be a string")
 
 
 def _serialize_preferences(preferences) -> dict[str, Any] | None:

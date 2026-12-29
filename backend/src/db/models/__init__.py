@@ -46,6 +46,7 @@ from src.db.models.promotions import (
 from src.db.models.session import UserSession
 from src.db.models.user import User, UserVerificationCode
 from src.db.models.user_preferences import UserPreferences
+from src.db.models.user_delivery_address import UserDeliveryAddress
 
 __all__ = [
     "Cart",
@@ -82,6 +83,7 @@ __all__ = [
     "UserOrderingRestaurantStat",
     "UserOrderingProcessedOrder",
     "UserPreferences",
+    "UserDeliveryAddress",
     "UserRoleAssignment",
     "UserSession",
     "UserVerificationCode",

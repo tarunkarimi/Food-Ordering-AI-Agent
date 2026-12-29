@@ -17,6 +17,8 @@ def _settings(**overrides):
         "DATABASE_URL": "postgresql+psycopg://app:secret@db.example.test:5432/orders?sslmode=verify-full",
         "JWT_SECRET_KEY": "j" * 48,
         "FRONTEND_ORIGINS": "https://shop.example.test",
+        "OTP_LOCAL_DELIVERY": False,
+        "LOCAL_OTP_LOGGING": False,
     }
     values.update(overrides)
     return Config(_env_file=None, **values)
@@ -40,6 +42,18 @@ def test_production_configuration_accepts_secure_endpoints():
     ],
 )
 def test_production_configuration_rejects_unsafe_values(overrides):
+    with pytest.raises(ValidationError):
+        _settings(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"OTP_LOCAL_DELIVERY": True},
+        {"LOCAL_OTP_LOGGING": True},
+    ],
+)
+def test_production_configuration_rejects_local_otp_controls(overrides):
     with pytest.raises(ValidationError):
         _settings(**overrides)
 

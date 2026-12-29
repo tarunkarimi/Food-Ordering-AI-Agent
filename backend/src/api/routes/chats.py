@@ -178,11 +178,13 @@ _remove_from_cart = remove_from_cart
 def _get_state_values(
     session_id: str,
     user_id: int,
+    subdomain: str | None = None,
 ) -> dict:
     state = chat_agent_service.get_state(
         _session_config(
             session_id,
             user_id=user_id,
+            subdomain=subdomain,
         )
     )
 
@@ -194,9 +196,9 @@ def _get_state_values(
     return {}
 
 
-def _clear_delivery_state(*, session_id: str, user_id: int) -> None:
+def _clear_delivery_state(*, session_id: str, user_id: int, subdomain: str | None = None) -> None:
     chat_agent_service.update_state(
-        _session_config(session_id, user_id=user_id),
+        _session_config(session_id, user_id=user_id, subdomain=subdomain),
         {
             "delivery_address": None,
             "delivery_address_draft": {},
@@ -220,7 +222,7 @@ def _prepare_delivery_state(
     subdomain: str | None = None,
 ) -> dict:
     """Expire abandoned drafts and isolate them from restaurant switches."""
-    values = _get_state_values(session_id, user_id)
+    values = _get_state_values(session_id, user_id, subdomain=subdomain)
     pending_checkout = bool(values.get("delivery_address_checkout_fingerprint"))
     stored_subdomain = values.get("subdomain")
     stored_restaurant = values.get("restaurant_name")
@@ -239,8 +241,8 @@ def _prepare_delivery_state(
         except ValueError:
             expired = True
     if (switched or expired) and not pending_checkout:
-        _clear_delivery_state(session_id=session_id, user_id=user_id)
-        values = _get_state_values(session_id, user_id)
+        _clear_delivery_state(session_id=session_id, user_id=user_id, subdomain=subdomain)
+        values = _get_state_values(session_id, user_id, subdomain=subdomain)
     return values
 
 
@@ -255,6 +257,7 @@ def _get_existing_cart(
     values = _get_state_values(
         session_id,
         user_id,
+        subdomain=subdomain,
     )
 
     restaurant_name = (
@@ -369,6 +372,7 @@ def get_current_state(
             _session_config(
                 session_id,
                 user_id=auth.user.id,
+                subdomain=subdomain,
             )
         )
 
@@ -501,6 +505,7 @@ def manual_add_to_cart(
             _session_config(
                 request.session_id,
                 user_id=auth.user.id,
+                subdomain=request.subdomain.strip(),
             ),
             {
                 "cart": updated_cart,
@@ -616,6 +621,7 @@ def manual_remove_from_cart(
             _session_config(
                 request.session_id,
                 user_id=auth.user.id,
+                subdomain=subdomain.strip(),
             ),
             {
                 "cart": updated_cart,
@@ -705,6 +711,7 @@ def manual_clear_cart(
             _session_config(
                 request.session_id,
                 user_id=auth.user.id,
+                subdomain=subdomain.strip(),
             ),
             {
                 "cart": empty_cart,
@@ -769,7 +776,11 @@ def update_chat_delivery_address(
         )
         complete = not missing
         chat_agent_service.update_state(
-            _session_config(request.session_id, user_id=auth.user.id),
+            _session_config(
+                request.session_id,
+                user_id=auth.user.id,
+                subdomain=request.subdomain.strip(),
+            ),
             {
                 "user_id": auth.user.id,
                 "restaurant_name": request.restaurant_name.strip(),
@@ -812,6 +823,7 @@ def cancel_chat_checkout(
     _clear_delivery_state(
         session_id=request.session_id,
         user_id=auth.user.id,
+        subdomain=request.subdomain.strip(),
     )
     return {"cancelled": True}
 
@@ -837,6 +849,7 @@ async def chat_order(
     graph_config = _session_config(
         session_id,
         user_id=auth.user.id,
+        subdomain=subdomain,
     )
     prior = _prepare_delivery_state(
         session_id=session_id,

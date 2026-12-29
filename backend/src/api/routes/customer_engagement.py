@@ -27,8 +27,8 @@ class ReviewCreate(BaseModel):
     review_text: str = Field(min_length=1, max_length=1000)
 
 
-def _restaurant_name(subdomain: str) -> str:
-    """Resolve a real restaurant before persisting customer engagement."""
+def _resolve_restaurant(subdomain: str, *, require_restaurant_business: bool = False) -> dict:
+    """Resolve a live catalog tenant before persisting customer engagement."""
     url = (
         f"{config.MENU_BACKEND_URL.rstrip('/')}/restaurants/"
         f"{quote(subdomain, safe='')}"
@@ -66,15 +66,70 @@ def _restaurant_name(subdomain: str) -> str:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Restaurant information could not be verified. Please try again.",
         )
-    return name.strip()
-
-
-def _serialize_favorite(favorite: RestaurantFavorite) -> dict:
+    business_type = str(data.get("business_type") or "restaurant").strip().casefold()
+    if require_restaurant_business and business_type != "restaurant":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only restaurants can be saved to Favorites.",
+        )
+    cuisine_types = [
+        str(value).strip()
+        for value in (data.get("cuisine_types") or [])
+        if str(value).strip()
+        and str(value).strip().casefold()
+        not in {"grocery", "restaurant", "synthetic", "supermarket", "convenience"}
+    ]
     return {
+        "name": name.strip(),
+        "business_type": business_type or "restaurant",
+        "cuisine_types": cuisine_types,
+        "city": data.get("city"),
+        "locality": data.get("locality"),
+        "listing_type": data.get("listing_type"),
+        "item_count": data.get("item_count"),
+        "average_rating": data.get("average_rating"),
+        "delivery_estimate_minutes": data.get("delivery_estimate_minutes"),
+        "delivery_available": data.get("delivery_available"),
+        "menu_price_min": data.get("menu_price_min"),
+        "latitude": data.get("latitude"),
+        "longitude": data.get("longitude"),
+    }
+
+
+def _restaurant_name(subdomain: str) -> str:
+    """Resolve a real restaurant name (reviews and legacy callers)."""
+    return _resolve_restaurant(subdomain)["name"]
+
+
+def _serialize_favorite(
+    favorite: RestaurantFavorite,
+    catalog: dict | None = None,
+) -> dict:
+    payload = {
         "subdomain": favorite.restaurant_subdomain,
         "name": favorite.restaurant_name,
         "created_at": favorite.created_at,
+        "available": catalog is not None,
     }
+    if catalog:
+        payload.update(
+            {
+                "name": catalog["name"] or favorite.restaurant_name,
+                "business_type": catalog.get("business_type") or "restaurant",
+                "cuisine_types": catalog.get("cuisine_types") or [],
+                "city": catalog.get("city"),
+                "locality": catalog.get("locality"),
+                "listing_type": catalog.get("listing_type"),
+                "item_count": catalog.get("item_count"),
+                "average_rating": catalog.get("average_rating"),
+                "delivery_estimate_minutes": catalog.get("delivery_estimate_minutes"),
+                "delivery_available": catalog.get("delivery_available"),
+                "menu_price_min": catalog.get("menu_price_min"),
+                "latitude": catalog.get("latitude"),
+                "longitude": catalog.get("longitude"),
+            }
+        )
+    return payload
 
 
 def _serialize_review(review: RestaurantReview) -> dict:
@@ -98,7 +153,15 @@ def list_favorites(
         .where(RestaurantFavorite.user_id == auth.user.id)
         .order_by(RestaurantFavorite.created_at.desc(), RestaurantFavorite.id.desc())
     ).all()
-    return {"favorites": [_serialize_favorite(item) for item in favorites]}
+    serialized = []
+    for item in favorites:
+        catalog = None
+        try:
+            catalog = _resolve_restaurant(item.restaurant_subdomain)
+        except HTTPException:
+            catalog = None
+        serialized.append(_serialize_favorite(item, catalog))
+    return {"favorites": serialized}
 
 
 @router.put("/favorites/{subdomain}")
@@ -107,7 +170,8 @@ def save_favorite(
     auth: AuthenticatedSession = Depends(get_current_session),
     db: Session = Depends(get_db),
 ) -> dict:
-    restaurant_name = _restaurant_name(subdomain)
+    catalog = _resolve_restaurant(subdomain, require_restaurant_business=True)
+    restaurant_name = catalog["name"]
     favorite = db.scalar(
         select(RestaurantFavorite).where(
             RestaurantFavorite.user_id == auth.user.id,
@@ -136,7 +200,8 @@ def save_favorite(
     elif favorite.restaurant_name != restaurant_name:
         favorite.restaurant_name = restaurant_name
         db.commit()
-    return {"favorite": _serialize_favorite(favorite)}
+    db.refresh(favorite)
+    return {"favorite": _serialize_favorite(favorite, catalog)}
 
 
 @router.delete("/favorites/{subdomain}", status_code=status.HTTP_204_NO_CONTENT)

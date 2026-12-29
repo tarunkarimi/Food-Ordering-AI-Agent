@@ -137,3 +137,36 @@ def test_reviews_require_owned_completed_order_and_reject_duplicates(monkeypatch
 def test_favorites_and_reviews_require_authentication():
     assert client.get("/api/restaurants/favorites").status_code == 401
     assert client.get("/api/restaurants/test/reviews").status_code == 401
+
+
+def test_favorites_reject_non_restaurant_business_types(monkeypatch):
+    _, token = signup_and_login()
+
+    class GroceryResponse:
+        status_code = 200
+        ok = True
+
+        @staticmethod
+        def json():
+            return {
+                "subdomain": "manual-grocery",
+                "name": "Manual Test Grocer",
+                "business_type": "grocery",
+            }
+
+    monkeypatch.setattr(
+        "src.api.routes.customer_engagement.requests.get",
+        lambda url, **_kwargs: GroceryResponse(),
+    )
+    rejected = client.put(
+        "/api/restaurants/favorites/manual-grocery",
+        headers=auth_headers(token),
+    )
+    assert rejected.status_code == 400
+    assert "restaurants" in rejected.json()["detail"].casefold()
+    assert (
+        client.get("/api/restaurants/favorites", headers=auth_headers(token)).json()[
+            "favorites"
+        ]
+        == []
+    )

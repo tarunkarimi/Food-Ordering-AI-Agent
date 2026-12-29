@@ -21,6 +21,10 @@ import { apiRequest } from "../auth/auth";
 import OrderingIntelligencePanel from "../components/OrderingIntelligencePanel";
 import RevealOnScroll from "../components/RevealOnScroll";
 import {
+  canCustomerCancelOrder,
+  formatOrderStatusLabel,
+} from "../orders/orderStatus";
+import {
   CategoryNavigation,
   EmptyState,
   FoodCard,
@@ -43,8 +47,67 @@ function PageHeading({ kicker, title, children }) {
   );
 }
 
+function uniqueAvailableDishes(items, limit) {
+  const seenTitles = new Set();
+  const unique = [];
+  for (const item of items) {
+    if (!isMenuItemAvailable(item)) continue;
+    const titleKey = String(item?.title || item?.name || item?.id || "")
+      .trim()
+      .toLowerCase();
+    if (!titleKey || seenTitles.has(titleKey)) continue;
+    seenTitles.add(titleKey);
+    unique.push(item);
+    if (unique.length >= limit) break;
+  }
+  return unique;
+}
+
+function RestaurantDiscoveryCard({ entry, navigate, badge }) {
+  const isGrocery = ["grocery", "supermarket", "convenience"].includes(
+    String(entry.business_type || "").toLowerCase(),
+  );
+  const cuisines = (entry.cuisine_types || []).filter((value) => {
+    const normalized = String(value || "").trim().toLowerCase();
+    return normalized && !["grocery", "restaurant", "synthetic"].includes(normalized);
+  });
+  const location = [entry.locality, entry.city].filter(Boolean).join(" · ");
+  const eta = entry.delivery_estimate_minutes;
+  const rating = entry.average_rating;
+  return (
+    <article className="restaurant-card" data-business-type={entry.business_type || "restaurant"}>
+      <p className="eyebrow">{badge}</p>
+      <h4>{entry.name}</h4>
+      <p>
+        {cuisines.length
+          ? cuisines.join(" · ")
+          : isGrocery
+            ? "Groceries & essentials"
+            : "Cuisine details unavailable"}
+      </p>
+      <p>{location || "Location data not available"}</p>
+      {rating != null && Number.isFinite(Number(rating)) && (
+        <p>Rating {Number(rating).toFixed(1)} / 5</p>
+      )}
+      {eta != null && Number.isFinite(Number(eta)) && (
+        <p>{Number(eta)} min estimated delivery</p>
+      )}
+      {entry.delivery_available === true && <p>Delivery available</p>}
+      {entry.delivery_available === false && <p>Delivery unavailable</p>}
+      <button
+        className="primary-action"
+        type="button"
+        onClick={() => navigate(`/restaurants/${encodeURIComponent(entry.subdomain)}`)}
+      >
+        {isGrocery ? "View store" : "View restaurant"} <ArrowRight size={15} />
+      </button>
+    </article>
+  );
+}
+
 export function HomePage({
   restaurant,
+  restaurantMetadata = null,
   menu,
   loading,
   error,
@@ -59,13 +122,18 @@ export function HomePage({
   cartUpdating = false,
   discoveryRestaurants = [],
   topRatedRestaurants = [],
+  groceryListings = [],
+  groceryProducts = [],
   discoveryFacets = { cuisines: [] },
   discoveryLoading = false,
   discoveryError = "",
   onDiscoveryRetry,
   onCuisineSelect,
+  activeSubdomain = "",
+  deliveryAddress = null,
+  menuApiBase = "/menu-api",
 }) {
-  const featured = menu.filter(isMenuItemAvailable).slice(0, 4);
+  const featured = useMemo(() => uniqueAvailableDishes(menu, 4), [menu]);
   const ratedRestaurants = topRatedRestaurants
     .filter(
       (entry) =>
@@ -78,12 +146,105 @@ export function HomePage({
         left.name.localeCompare(right.name),
     )
     .slice(0, 3);
-  const motionDishes = useMemo(
-    () => menu.filter(isMenuItemAvailable).slice(0, 5),
-    [menu],
+  const motionDishes = useMemo(() => uniqueAvailableDishes(menu, 5), [menu]);
+  const isGroceryContext = ["grocery", "supermarket", "convenience"].includes(
+    String(restaurantMetadata?.business_type || "").toLowerCase(),
   );
+  const locationLabel =
+    [restaurantMetadata?.locality, restaurantMetadata?.city]
+      .filter(Boolean)
+      .join(" · ") ||
+    restaurantMetadata?.address ||
+    "";
+  const deliverySummary = deliveryAddress?.recipient_name
+    ? [
+        deliveryAddress.recipient_name,
+        [deliveryAddress.house_building, deliveryAddress.street_locality]
+          .filter(Boolean)
+          .join(", "),
+        [deliveryAddress.city, deliveryAddress.postal_code].filter(Boolean).join(" "),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
   const heroStageRef = useRef(null);
   const editorialRef = useRef(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState("");
+  const [searchHits, setSearchHits] = useState({
+    restaurants: [],
+    groceries: [],
+    products: [],
+    menu: [],
+  });
+  const searchBlurTimer = useRef(0);
+
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!searchOpen || query.length < 2) {
+      setSearchHits({ restaurants: [], groceries: [], products: [], menu: [] });
+      setSearchLoading(false);
+      setSearchError("");
+      return undefined;
+    }
+    let active = true;
+    const handle = window.setTimeout(async () => {
+      setSearchLoading(true);
+      setSearchError("");
+      try {
+        const [restaurantResponse, groceryResponse, productResponse] =
+          await Promise.all([
+            fetch(
+              `${menuApiBase}/restaurants?q=${encodeURIComponent(query)}&business_type=restaurant&limit=5&offset=0`,
+            ),
+            fetch(
+              `${menuApiBase}/restaurants?q=${encodeURIComponent(query)}&business_type=grocery&limit=5&offset=0`,
+            ),
+            fetch(
+              `${menuApiBase}/products?q=${encodeURIComponent(query)}&available_only=true`,
+            ),
+          ]);
+        if (!restaurantResponse.ok || !groceryResponse.ok || !productResponse.ok) {
+          throw new Error("Search is temporarily unavailable.");
+        }
+        const restaurants = await restaurantResponse.json();
+        const groceries = await groceryResponse.json();
+        const products = await productResponse.json();
+        const needle = query.toLowerCase();
+        const menuMatches = menu
+          .filter((item) =>
+            [item.title, item.description, getMenuItemCategory(item)]
+              .filter(Boolean)
+              .some((value) => String(value).toLowerCase().includes(needle)),
+          )
+          .slice(0, 5);
+        if (!active) return;
+        setSearchHits({
+          restaurants: Array.isArray(restaurants?.restaurants)
+            ? restaurants.restaurants.slice(0, 5)
+            : [],
+          groceries: Array.isArray(groceries?.restaurants)
+            ? groceries.restaurants.slice(0, 5)
+            : [],
+          products: Array.isArray(products?.products)
+            ? products.products.slice(0, 6)
+            : [],
+          menu: menuMatches,
+        });
+      } catch (error) {
+        if (!active) return;
+        setSearchHits({ restaurants: [], groceries: [], products: [], menu: [] });
+        setSearchError(error.message || "Search is temporarily unavailable.");
+      } finally {
+        if (active) setSearchLoading(false);
+      }
+    }, 280);
+    return () => {
+      active = false;
+      window.clearTimeout(handle);
+    };
+  }, [menu, menuApiBase, searchOpen, searchQuery]);
 
   useEffect(() => {
     const stage = heroStageRef.current;
@@ -222,12 +383,161 @@ export function HomePage({
               Find your next favourite from {restaurant} — with a little help
               from FoodAI.
             </p>
-            <SearchBar
-              value={searchQuery}
-              onChange={setSearchQuery}
-              onSubmit={() => navigate("/menu")}
-              placeholder="Search dishes or ingredients"
-            />
+            <div className="home-search-shell">
+              <SearchBar
+                inputId="home-catalog-search"
+                value={searchQuery}
+                onChange={(value) => {
+                  window.clearTimeout(searchBlurTimer.current);
+                  setSearchQuery(value);
+                  if (value.trim().length >= 2) setSearchOpen(true);
+                  else if (!value.trim()) setSearchOpen(false);
+                }}
+                onSubmit={() => {
+                  setSearchOpen(false);
+                  navigate("/menu");
+                }}
+                onFocus={() => {
+                  window.clearTimeout(searchBlurTimer.current);
+                  setSearchOpen(true);
+                }}
+                onBlur={() => {
+                  searchBlurTimer.current = window.setTimeout(() => {
+                    const shell = document.querySelector(".home-search-shell");
+                    if (shell?.contains(document.activeElement)) return;
+                    setSearchOpen(false);
+                  }, 180);
+                }}
+                placeholder="Search restaurants, dishes, or groceries"
+                label="Search FoodAI"
+              />
+              {searchOpen && searchQuery.trim().length >= 2 && (
+                <div
+                  className="home-search-results"
+                  role="listbox"
+                  aria-label="Search suggestions"
+                >
+                  {searchLoading && (
+                    <p className="home-search-status" role="status">
+                      Searching the catalog…
+                    </p>
+                  )}
+                  {searchError && (
+                    <p className="home-search-status" role="alert">
+                      {searchError}
+                    </p>
+                  )}
+                  {!searchLoading &&
+                    !searchError &&
+                    !searchHits.menu.length &&
+                    !searchHits.restaurants.length &&
+                    !searchHits.groceries.length &&
+                    !searchHits.products.length && (
+                      <p className="home-search-status">
+                        No matches for “{searchQuery.trim()}”. Try another dish,
+                        store, or cuisine.
+                      </p>
+                    )}
+                  {searchHits.menu.length > 0 && (
+                    <div className="home-search-group">
+                      <h3>From this menu</h3>
+                      {searchHits.menu.map((item) => (
+                        <button
+                          key={`menu-${item.id}`}
+                          type="button"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            onDetails(item);
+                          }}
+                        >
+                          <strong>{item.title}</strong>
+                          <span>
+                            {getMenuItemCategory(item) || restaurant} ·{" "}
+                            {formatCurrency(item.base_price)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {searchHits.restaurants.length > 0 && (
+                    <div className="home-search-group">
+                      <h3>Restaurants</h3>
+                      {searchHits.restaurants.map((entry) => (
+                        <button
+                          key={`rest-${entry.subdomain}`}
+                          type="button"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            navigate(
+                              `/restaurants/${encodeURIComponent(entry.subdomain)}`,
+                            );
+                          }}
+                        >
+                          <strong>{entry.name}</strong>
+                          <span>
+                            {(entry.cuisine_types || []).slice(0, 3).join(" · ") ||
+                              "Restaurant"}
+                            {entry.city ? ` · ${entry.city}` : ""}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {searchHits.groceries.length > 0 && (
+                    <div className="home-search-group">
+                      <h3>Grocery stores</h3>
+                      {searchHits.groceries.map((entry) => (
+                        <button
+                          key={`groc-${entry.subdomain}`}
+                          type="button"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            navigate(
+                              `/restaurants/${encodeURIComponent(entry.subdomain)}`,
+                            );
+                          }}
+                        >
+                          <strong>{entry.name}</strong>
+                          <span>
+                            Grocery
+                            {entry.city ? ` · ${entry.city}` : ""}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {searchHits.products.length > 0 && (
+                    <div className="home-search-group">
+                      <h3>Products</h3>
+                      {searchHits.products.map((item) => (
+                        <button
+                          key={`prod-${item.subdomain}-${item.id}`}
+                          type="button"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            navigate(
+                              `/restaurants/${encodeURIComponent(item.subdomain)}`,
+                            );
+                          }}
+                        >
+                          <strong>{item.title}</strong>
+                          <span>
+                            {item.store_name || item.subdomain}
+                            {item.base_price != null
+                              ? ` · ${formatCurrency(item.base_price)}`
+                              : ""}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
             <div className="home-hero-actions">
               <button
                 className="primary-action"
@@ -246,7 +556,27 @@ export function HomePage({
             </div>
             <div className="home-location">
               <MapPin size={15} />
-              <span>Ordering from {restaurant}</span>
+              <div className="home-location-actions">
+                <span>
+                  Ordering from {restaurant}
+                  {locationLabel ? ` · ${locationLabel}` : ""}
+                </span>
+                {deliverySummary ? (
+                  <span>Checkout draft: {deliverySummary}</span>
+                ) : (
+                  <span>
+                    Saved addresses and delivery PIN checks are managed at
+                    checkout.
+                  </span>
+                )}
+                <button
+                  className="text-action"
+                  type="button"
+                  onClick={() => navigate("/checkout")}
+                >
+                  {deliverySummary ? "Continue to checkout" : "Manage delivery address"}
+                </button>
+              </div>
             </div>
           </div>
           <div
@@ -288,20 +618,29 @@ export function HomePage({
         data-testid="food-motion-section"
       >
         <div className="editorial-heading">
-          <div className="editorial-overline">THE MENU, IN ITS OWN RHYTHM</div>
+          <div className="editorial-overline">
+            {isGroceryContext
+              ? "THE AISLES, IN THEIR OWN RHYTHM"
+              : "THE MENU, IN ITS OWN RHYTHM"}
+          </div>
           <h2 id="home-editorial-title">
             Good things
             <br />
             <em>come around.</em>
           </h2>
           <p>
-            Explore what’s being served at {restaurant}. Find something
-            familiar, or follow a new craving.
+            {isGroceryContext
+              ? `Browse what’s stocked at ${restaurant}. Pick an aisle, or jump straight to essentials.`
+              : `Explore what’s being served at ${restaurant}. Find something familiar, or follow a new craving.`}
           </p>
         </div>
         <div
           className="food-motion-stage"
-          aria-label="Food photographs from the menu"
+          aria-label={
+            isGroceryContext
+              ? "Product photographs from the store"
+              : "Food photographs from the menu"
+          }
           data-testid="food-motion-stage"
         >
           {motionDishes.map((item, index) => (
@@ -328,18 +667,40 @@ export function HomePage({
           <section
             className="home-section category-section"
             aria-labelledby="home-categories-title"
+            data-catalog-kind={isGroceryContext ? "grocery" : "restaurant"}
           >
             <div className="section-heading">
               <div>
-                <p className="eyebrow">EXPLORE BY CRAVING</p>
+                <p className="eyebrow">
+                  {isGroceryContext ? "SHOP BY AISLE" : "EXPLORE BY CRAVING"}
+                </p>
                 <h2 id="home-categories-title">
-                  What sounds <em>good?</em>
+                  {isGroceryContext ? (
+                    <>
+                      What do you <em>need?</em>
+                    </>
+                  ) : (
+                    <>
+                      What sounds <em>good?</em>
+                    </>
+                  )}
                 </h2>
+                <p>
+                  {isGroceryContext
+                    ? "These aisles come from the selected grocery store’s catalog (for example Produce for fresh fruit)."
+                    : "These categories come from the selected restaurant’s live menu."}
+                </p>
               </div>
             </div>
             <CategoryNavigation
               categories={categories}
               selected={selectedCategory}
+              allLabel={isGroceryContext ? "All items" : "All dishes"}
+              ariaLabel={
+                isGroceryContext
+                  ? "Filter grocery aisles"
+                  : "Filter menu categories"
+              }
               onSelect={(category) => {
                 onCategory(category);
                 navigate("/menu");
@@ -410,31 +771,12 @@ export function HomePage({
                   <h3>Highest rated listings</h3>
                   <div className="restaurant-grid">
                     {ratedRestaurants.map((entry) => (
-                      <article
-                        className="restaurant-card"
+                      <RestaurantDiscoveryCard
                         key={`rated-${entry.subdomain}`}
-                      >
-                        <p className="eyebrow">CATALOG RATING</p>
-                        <h4>{entry.name}</h4>
-                        <p>
-                          {(entry.cuisine_types || []).join(" · ") ||
-                            "Cuisine details unavailable"}
-                        </p>
-                        <p>
-                          Rating {Number(entry.average_rating).toFixed(1)} / 5
-                        </p>
-                        <button
-                          className="primary-action"
-                          type="button"
-                          onClick={() =>
-                            navigate(
-                              `/restaurants/${encodeURIComponent(entry.subdomain)}`,
-                            )
-                          }
-                        >
-                          View restaurant <ArrowRight size={15} />
-                        </button>
-                      </article>
+                        entry={entry}
+                        navigate={navigate}
+                        badge="CATALOG RATING"
+                      />
                     ))}
                   </div>
                 </div>
@@ -446,43 +788,16 @@ export function HomePage({
                     {discoveryRestaurants
                       .slice(0, ratedRestaurants.length ? 6 : 3)
                       .map((entry) => (
-                        <article
-                          className="restaurant-card"
+                        <RestaurantDiscoveryCard
                           key={entry.subdomain}
-                        >
-                          <p className="eyebrow">
-                            {entry.listing_type === "demo"
+                          entry={entry}
+                          navigate={navigate}
+                          badge={
+                            entry.listing_type === "demo"
                               ? "DEMO LISTING"
-                              : "RESTAURANT"}
-                          </p>
-                          <h4>{entry.name}</h4>
-                          <p>
-                            {(entry.cuisine_types || []).join(" · ") ||
-                              "Cuisine details unavailable"}
-                          </p>
-                          <p>
-                            {[entry.locality, entry.city]
-                              .filter(Boolean)
-                              .join(" · ") || "Location data not available"}
-                          </p>
-                          {entry.delivery_available === true && (
-                            <p>Delivery available</p>
-                          )}
-                          {entry.delivery_available === false && (
-                            <p>Delivery unavailable</p>
-                          )}
-                          <button
-                            className="primary-action"
-                            type="button"
-                            onClick={() =>
-                              navigate(
-                                `/restaurants/${encodeURIComponent(entry.subdomain)}`,
-                              )
-                            }
-                          >
-                            View restaurant <ArrowRight size={15} />
-                          </button>
-                        </article>
+                              : "RESTAURANT"
+                          }
+                        />
                       ))}
                   </div>
                 </div>
@@ -491,6 +806,51 @@ export function HomePage({
                   Restaurant listings will appear here when the catalog is
                   available.
                 </EmptyState>
+              )}
+              {groceryListings.length > 0 && (
+                <div className="restaurant-collection grocery-collection">
+                  <h3>Nearby grocery & essentials</h3>
+                  <div className="restaurant-grid">
+                    {groceryListings.slice(0, 4).map((entry) => (
+                      <RestaurantDiscoveryCard
+                        key={`grocery-${entry.subdomain}`}
+                        entry={entry}
+                        navigate={navigate}
+                        badge="GROCERY"
+                      />
+                    ))}
+                  </div>
+                  {groceryProducts.length > 0 && (
+                    <div className="home-grocery-products">
+                      <h3>Essentials from grocery stores</h3>
+                      <div className="menu-grid home-featured-grid">
+                        {groceryProducts.slice(0, 4).map((item, index) => (
+                          <FoodCard
+                            key={`gprod-${item.subdomain}-${item.id}`}
+                            animationIndex={index}
+                            item={item}
+                            onDetails={() =>
+                              navigate(
+                                `/restaurants/${encodeURIComponent(item.subdomain)}`,
+                              )
+                            }
+                            onAdd={async () => {
+                              navigate(
+                                `/restaurants/${encodeURIComponent(item.subdomain)}`,
+                              );
+                              return false;
+                            }}
+                            addPending={false}
+                          />
+                        ))}
+                      </div>
+                      <p className="home-search-status">
+                        Open a store to add grocery items with the correct cart
+                        and stock checks for that tenant.
+                      </p>
+                    </div>
+                  )}
+                </div>
               )}
             </>
           )}
@@ -501,9 +861,19 @@ export function HomePage({
         <section className="home-section" aria-labelledby="featured-title">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">FROM THIS MENU</p>
+              <p className="eyebrow">
+                {isGroceryContext ? "FROM THIS STORE" : "FROM THIS MENU"}
+              </p>
               <h2 id="featured-title">
-                A few dishes to <em>discover.</em>
+                {isGroceryContext ? (
+                  <>
+                    A few items to <em>discover.</em>
+                  </>
+                ) : (
+                  <>
+                    A few dishes to <em>discover.</em>
+                  </>
+                )}
               </h2>
             </div>
           </div>
@@ -514,7 +884,7 @@ export function HomePage({
           ) : loading ? (
             <div className="menu-state" role="status">
               <Loader2 className="spin" size={20} />
-              Loading dishes...
+              {isGroceryContext ? "Loading products..." : "Loading dishes..."}
             </div>
           ) : featured.length ? (
             <div className="menu-grid home-featured-grid">
@@ -530,7 +900,13 @@ export function HomePage({
               ))}
             </div>
           ) : (
-            <EmptyState title="The menu is being prepared">
+            <EmptyState
+              title={
+                isGroceryContext
+                  ? "The store catalog is being prepared"
+                  : "The menu is being prepared"
+              }
+            >
               Please check again in a little while.
             </EmptyState>
           )}
@@ -609,7 +985,11 @@ export function HomePage({
       <RevealOnScroll className="home-insights">
         <OrderingIntelligencePanel
           restaurantName={restaurant}
-          subdomain={import.meta.env.VITE_RESTAURANT_SUBDOMAIN || "test"}
+          subdomain={
+            activeSubdomain ||
+            import.meta.env.VITE_RESTAURANT_SUBDOMAIN ||
+            "test"
+          }
         />
       </RevealOnScroll>
     </div>
@@ -618,6 +998,7 @@ export function HomePage({
 
 export function MenuPage({
   restaurant,
+  restaurantMetadata = null,
   items,
   loading,
   error,
@@ -632,24 +1013,63 @@ export function MenuPage({
   sortOrder,
   setSortOrder,
   cartUpdating = false,
+  navigate,
 }) {
   const [dietFilter, setDietFilter] = useState("all");
   const [priceFilter, setPriceFilter] = useState("all");
   const [availableOnly, setAvailableOnly] = useState(false);
+  const isDemoListing = restaurantMetadata?.listing_type === "demo";
+  const filtersActive = Boolean(
+    searchQuery.trim() ||
+      selectedCategory !== "All" ||
+      dietFilter !== "all" ||
+      priceFilter !== "all" ||
+      availableOnly,
+  );
+  // Prefer API item_count so search/category filtering in App cannot look like a empty catalog.
+  const catalogItemCount = Number(restaurantMetadata?.item_count);
+  const catalogEmpty =
+    !loading &&
+    !error &&
+    (Number.isFinite(catalogItemCount)
+      ? catalogItemCount === 0
+      : items.length === 0 && !filtersActive);
   const filteredItems = items.filter((item) => {
-    const price = Number(item.base_price);
+    const rawPrice = item.base_price ?? item.variation?.price;
+    const price = Number(rawPrice);
+    const hasPrice =
+      rawPrice !== undefined &&
+      rawPrice !== null &&
+      rawPrice !== "" &&
+      Number.isFinite(price);
+    const vegetarian =
+      item.is_vegetarian === true ||
+      item.is_veg === true ||
+      item.vegetarian === true ||
+      (Array.isArray(item.labels) &&
+        item.labels.some((label) => String(label).toUpperCase() === "VEG"));
+    const nonVegetarian =
+      item.is_vegetarian === false ||
+      item.is_veg === false ||
+      item.vegetarian === false ||
+      (Array.isArray(item.labels) &&
+        item.labels.some((label) =>
+          ["NON-VEG", "NONVEG", "NON_VEGETARIAN"].includes(
+            String(label).toUpperCase(),
+          ),
+        ));
+    // Unknown dietary state is never inferred; veg/non-veg filters require explicit flags.
     const matchesDiet =
       dietFilter === "all" ||
-      (dietFilter === "vegetarian"
-        ? item.is_vegetarian === true
-        : item.is_vegetarian === false);
+      (dietFilter === "vegetarian" ? vegetarian : nonVegetarian);
     const matchesPrice =
       priceFilter === "all" ||
-      (priceFilter === "under-200"
-        ? price < 200
-        : priceFilter === "200-400"
-          ? price >= 200 && price <= 400
-          : price > 400);
+      (hasPrice &&
+        (priceFilter === "under-200"
+          ? price < 200
+          : priceFilter === "200-400"
+            ? price >= 200 && price <= 400
+            : price > 400));
     return (
       matchesDiet &&
       matchesPrice &&
@@ -670,20 +1090,36 @@ export function MenuPage({
   );
   if (uncategorizedItems.length)
     groupedItems.push({ category: "From the menu", items: uncategorizedItems });
+  const locationLabel = [restaurantMetadata?.locality, restaurantMetadata?.city]
+    .filter(Boolean)
+    .join(" · ");
   return (
-    <section className="catalog-page">
-      <PageHeading kicker={restaurant.toUpperCase()} title="Explore the menu">
-        Find something you’ll love, made by the restaurant.
+    <section className="catalog-page explore-menu-page">
+      <PageHeading
+        kicker={(restaurant || "Restaurant").toUpperCase()}
+        title="Explore the menu"
+      >
+        {isDemoListing
+          ? "This is a location discovery listing. Ordering dishes will appear here once a verified menu is available."
+          : "Find something you’ll love from the selected restaurant’s live menu. Search and filters apply to this restaurant only."}
+        {locationLabel ? ` · ${locationLabel}` : ""}
       </PageHeading>
       <div className="catalog-toolbar">
-        <SearchBar value={searchQuery} onChange={setSearchQuery} />
+        <SearchBar
+          inputId="explore-menu-search"
+          value={searchQuery}
+          onChange={setSearchQuery}
+          placeholder="Search dishes or ingredients"
+          label="Search dishes or ingredients"
+        />
         <label className="sort-control">
           <span>Sort by</span>
           <select
+            aria-label="Sort dishes"
             value={sortOrder}
             onChange={(event) => setSortOrder(event.target.value)}
           >
-            <option value="recommended">Recommended</option>
+            <option value="recommended">Recommended (menu order)</option>
             <option value="price-low">Price: low to high</option>
             <option value="price-high">Price: high to low</option>
             <option value="name">Name</option>
@@ -755,7 +1191,21 @@ export function MenuPage({
           Setting the table...
         </div>
       ) : filteredItems.length ? (
-        groupedItems.map(({ category, items: group }) => (
+        // Recommended keeps restaurant category sections. Other sorts flatten so
+        // price/name order is visible even when each category has one dish.
+        (sortOrder === "recommended" ? groupedItems : [
+          {
+            category:
+              sortOrder === "price-low"
+                ? "Price: low to high"
+                : sortOrder === "price-high"
+                  ? "Price: high to low"
+                  : sortOrder === "name"
+                    ? "A–Z"
+                    : "Sorted dishes",
+            items: filteredItems,
+          },
+        ]).map(({ category, items: group }) => (
           <section
             className="menu-category-section"
             key={category}
@@ -785,9 +1235,28 @@ export function MenuPage({
             </div>
           </section>
         ))
+      ) : catalogEmpty && isDemoListing ? (
+        <EmptyState
+          title="Menu not yet verified"
+          action={navigate ? () => navigate("/restaurants") : undefined}
+          actionLabel="Browse restaurants"
+        >
+          {restaurant} is a discovery listing. FoodAI does not yet have a
+          verified orderable menu for this business.
+        </EmptyState>
+      ) : catalogEmpty ? (
+        <EmptyState
+          title="This menu is empty"
+          action={onRetry}
+          actionLabel="Try again"
+        >
+          The restaurant catalog returned successfully with no dishes yet.
+        </EmptyState>
       ) : (
         <EmptyState title="No dishes found">
-          Try a different search, category, or dietary filter.
+          {filtersActive
+            ? "Try a different search, category, diet, price, or availability filter."
+            : "No dishes match the current view."}
         </EmptyState>
       )}
     </section>
@@ -902,12 +1371,35 @@ export function RestaurantsPage({
   const pageSize = 12;
   const firstResult = total ? offset + 1 : 0;
   const lastResult = Math.min(offset + restaurants.length, total);
+  const filtersActive = Boolean(
+    query.trim() ||
+      city ||
+      cuisine ||
+      locality ||
+      deliveryFilter !== "all" ||
+      dietFilter !== "all" ||
+      menuPrice !== "all" ||
+      minimumRating ||
+      sortBy !== "name",
+  );
+  const clearFilters = () => {
+    setQuery("");
+    setCity("");
+    setCuisine("");
+    setLocality("");
+    setDeliveryFilter("all");
+    setDietFilter("all");
+    setMenuPrice("all");
+    setMinimumRating("");
+    setSortBy("name");
+  };
   return (
     <section className="catalog-page restaurants-page">
       <PageHeading kicker="FIND A PLACE TO EAT" title="Restaurants">
         Search restaurant names, cuisines, dishes, categories, and ingredients
-        from the catalog. Ratings and delivery details appear only when
-        provided.
+        across the restaurant catalog. Ratings and delivery details appear only
+        when the menu service provides them. Grocery stores are listed under
+        Home essentials, not here.
       </PageHeading>
       <div className="catalog-toolbar">
         <SearchBar
@@ -915,13 +1407,17 @@ export function RestaurantsPage({
           onChange={setQuery}
           placeholder="Search restaurants, dishes, or cuisine"
           label="Search restaurants"
+          inputId="restaurants-catalog-search"
         />
         <label className="sort-control">
           <span>City</span>
           <select
             aria-label="Filter by city"
             value={city}
-            onChange={(event) => setCity(event.target.value)}
+            onChange={(event) => {
+              setCity(event.target.value);
+              setLocality("");
+            }}
           >
             <option value="">All cities</option>
             {cities.map((value) => (
@@ -1024,6 +1520,15 @@ export function RestaurantsPage({
             <option value="minimum-order">Minimum order</option>
           </select>
         </label>
+        {filtersActive && (
+          <button
+            type="button"
+            className="text-action restaurants-clear-filters"
+            onClick={clearFilters}
+          >
+            Clear filters
+          </button>
+        )}
       </div>
       {error ? (
         <div className="menu-state menu-state--error" role="alert">
@@ -1044,12 +1549,22 @@ export function RestaurantsPage({
               restaurant.subdomain,
             );
             const favoriteBusy = favoritePending === restaurant.subdomain;
+            const isDemo = restaurant.listing_type === "demo";
+            const menuStatus = restaurant.item_count
+              ? `${restaurant.item_count} menu items`
+              : isDemo
+                ? "Demo listing · menu not loaded for ordering"
+                : "Menu not yet verified";
             return (
-              <article className="restaurant-card" key={restaurant.subdomain}>
+              <article
+                className="restaurant-card"
+                key={restaurant.subdomain}
+                data-business-type={restaurant.business_type || "restaurant"}
+                data-listing-type={restaurant.listing_type || "unknown"}
+                data-subdomain={restaurant.subdomain}
+              >
                 <p className="eyebrow">
-                  {restaurant.listing_type === "demo"
-                    ? "DEMO LISTING"
-                    : "RESTAURANT"}
+                  {isDemo ? "DEMO LISTING" : "RESTAURANT"}
                 </p>
                 <h2>{restaurant.name}</h2>
                 <p>
@@ -1061,11 +1576,7 @@ export function RestaurantsPage({
                     .filter(Boolean)
                     .join(" · ") || "Location data not available"}
                 </p>
-                <p>
-                  {restaurant.item_count
-                    ? `${restaurant.item_count} menu items`
-                    : "Menu not yet verified"}
-                </p>
+                <p>{menuStatus}</p>
                 {restaurant.menu_price_min != null && (
                   <p>
                     Menu items from {formatCurrency(restaurant.menu_price_min)}
@@ -1137,19 +1648,26 @@ export function RestaurantsPage({
           title={
             total
               ? "No restaurants on this page"
-              : query ||
-                  city ||
-                  cuisine ||
-                  locality ||
-                  deliveryFilter !== "all" ||
-                  dietFilter !== "all" ||
-                  menuPrice !== "all" ||
-                  minimumRating
+              : filtersActive
                 ? "No restaurants match those filters"
                 : "No restaurants are available"
           }
         >
-          Try another search or clear a filter.
+          {filtersActive ? (
+            <>
+              Try another search, or{" "}
+              <button
+                type="button"
+                className="text-action"
+                onClick={clearFilters}
+              >
+                clear filters
+              </button>
+              .
+            </>
+          ) : (
+            "Restaurant listings will appear here when the catalog is available."
+          )}
         </EmptyState>
       )}
       {!error && total > 0 && (
@@ -1196,9 +1714,10 @@ export function SavedRestaurantsPage({
   navigate,
 }) {
   return (
-    <section className="catalog-page restaurants-page">
+    <section className="catalog-page restaurants-page favorites-page">
       <PageHeading kicker="SAVED FOR LATER" title="Your favorites">
-        Restaurants you saved to your account.
+        Restaurants you saved to your account. Grocery stores and individual
+        dishes are not part of Favorites.
       </PageHeading>
       {error && (
         <div className="menu-state menu-state--error" role="alert">
@@ -1215,40 +1734,109 @@ export function SavedRestaurantsPage({
         </div>
       ) : favorites.length ? (
         <div className="restaurant-grid">
-          {favorites.map((favorite) => (
-            <article className="restaurant-card" key={favorite.subdomain}>
-              <p className="eyebrow">YOUR FAVORITE</p>
-              <h2>{favorite.name}</h2>
-              <div className="restaurant-card-actions">
-                <button
-                  className="primary-action"
-                  type="button"
-                  onClick={() =>
-                    navigate(
-                      `/restaurants/${encodeURIComponent(favorite.subdomain)}`,
-                    )
-                  }
-                >
-                  View restaurant <ArrowRight size={15} />
-                </button>
-                <button
-                  className="favorite-toggle"
-                  type="button"
-                  disabled={favoritePending === favorite.subdomain}
-                  onClick={() => onRemove(favorite.subdomain)}
-                >
-                  <Heart size={16} fill="currentColor" />
-                  {favoritePending === favorite.subdomain
-                    ? "Removing…"
-                    : "Remove"}
-                </button>
-              </div>
-            </article>
-          ))}
+          {favorites.map((favorite) => {
+            const unavailable = favorite.available === false;
+            const isDemo = favorite.listing_type === "demo";
+            const locationLabel = [favorite.locality, favorite.city]
+              .filter(Boolean)
+              .join(" · ");
+            const menuStatus = unavailable
+              ? "Restaurant unavailable in the live catalog"
+              : favorite.item_count
+                ? `${favorite.item_count} menu items`
+                : isDemo
+                  ? "Demo listing · menu not loaded for ordering"
+                  : "Menu not yet verified";
+            return (
+              <article
+                className={`restaurant-card${unavailable ? " is-unavailable" : ""}`}
+                key={favorite.subdomain}
+                data-subdomain={favorite.subdomain}
+                data-favorite-available={unavailable ? "false" : "true"}
+              >
+                <p className="eyebrow">
+                  {unavailable
+                    ? "UNAVAILABLE"
+                    : isDemo
+                      ? "DEMO LISTING"
+                      : "YOUR FAVORITE"}
+                </p>
+                <h2>{favorite.name}</h2>
+                <p>
+                  {(favorite.cuisine_types || []).join(" · ") ||
+                    (unavailable
+                      ? "Catalog details unavailable"
+                      : "Cuisine details unavailable")}
+                </p>
+                <p>{locationLabel || "Location data not available"}</p>
+                <p>{menuStatus}</p>
+                {favorite.menu_price_min != null && (
+                  <p>
+                    Menu items from {formatCurrency(favorite.menu_price_min)}
+                  </p>
+                )}
+                {favorite.average_rating != null && (
+                  <p>
+                    Rating {Number(favorite.average_rating).toFixed(1)} / 5
+                  </p>
+                )}
+                {favorite.delivery_estimate_minutes != null && (
+                  <p>
+                    {favorite.delivery_estimate_minutes} min estimated delivery
+                  </p>
+                )}
+                {favorite.delivery_available === true && <p>Delivery available</p>}
+                {favorite.delivery_available === false && (
+                  <p>Delivery unavailable</p>
+                )}
+                <div className="restaurant-card-actions">
+                  {Number.isFinite(favorite.latitude) &&
+                    Number.isFinite(favorite.longitude) && (
+                      <a
+                        className="text-action"
+                        href={`https://www.openstreetmap.org/?mlat=${favorite.latitude}&mlon=${favorite.longitude}#map=17/${favorite.latitude}/${favorite.longitude}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <MapPin size={14} /> View location
+                      </a>
+                    )}
+                  <button
+                    className="primary-action"
+                    type="button"
+                    disabled={unavailable}
+                    onClick={() =>
+                      navigate(
+                        `/restaurants/${encodeURIComponent(favorite.subdomain)}`,
+                      )
+                    }
+                  >
+                    View restaurant <ArrowRight size={15} />
+                  </button>
+                  <button
+                    className="favorite-toggle"
+                    type="button"
+                    disabled={favoritePending === favorite.subdomain}
+                    aria-label={`Remove ${favorite.name} from favorites`}
+                    onClick={() => onRemove(favorite.subdomain)}
+                  >
+                    <Heart size={16} fill="currentColor" aria-hidden="true" />
+                    {favoritePending === favorite.subdomain
+                      ? "Removing…"
+                      : "Remove"}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
         </div>
       ) : (
         !error && (
-          <EmptyState title="No saved restaurants yet">
+          <EmptyState
+            title="No saved restaurants yet"
+            action={() => navigate("/restaurants")}
+            actionLabel="Explore restaurants"
+          >
             Save a restaurant from discovery and it will appear here.
           </EmptyState>
         )
@@ -1285,12 +1873,26 @@ export function RestaurantDetailsPage({
   const [priceFilter, setPriceFilter] = useState("all");
   const [availableOnly, setAvailableOnly] = useState(false);
   const filteredItems = items.filter((item) => {
-    const price = Number(item.base_price);
+    const price = Number(item.base_price ?? item.variation?.price ?? 0);
+    const vegetarian =
+      item.is_vegetarian === true ||
+      item.is_veg === true ||
+      item.vegetarian === true ||
+      (Array.isArray(item.labels) &&
+        item.labels.some((label) => String(label).toUpperCase() === "VEG"));
+    const nonVegetarian =
+      item.is_vegetarian === false ||
+      item.is_veg === false ||
+      item.vegetarian === false ||
+      (Array.isArray(item.labels) &&
+        item.labels.some((label) =>
+          ["NON-VEG", "NONVEG", "NON_VEGETARIAN"].includes(
+            String(label).toUpperCase(),
+          ),
+        ));
     const matchesDiet =
       dietFilter === "all" ||
-      (dietFilter === "vegetarian"
-        ? item.is_vegetarian === true
-        : item.is_vegetarian === false);
+      (dietFilter === "vegetarian" ? vegetarian : nonVegetarian);
     const matchesPrice =
       priceFilter === "all" ||
       (priceFilter === "under-200"
@@ -2533,6 +3135,12 @@ export function CheckoutPage({
   const [paymentMethod, setPaymentMethod] = useState("cash_on_delivery");
   const [substitutionPreference, setSubstitutionPreference] =
     useState("ask_customer");
+  const [savedAddresses, setSavedAddresses] = useState([]);
+  const [selectedSavedId, setSelectedSavedId] = useState("");
+  const [saveAddressAfterOrder, setSaveAddressAfterOrder] = useState(false);
+  const [addressLabel, setAddressLabel] = useState("Home");
+  const [serviceability, setServiceability] = useState(null);
+  const [addressesError, setAddressesError] = useState("");
   const fields = [
     ["recipient_name", "Recipient name", "text", true],
     ["phone", "Mobile number", "tel", true],
@@ -2543,13 +3151,80 @@ export function CheckoutPage({
     ["state", "State", "text", true],
     ["postal_code", "PIN code", "text", true],
   ];
+
+  useEffect(() => {
+    let active = true;
+    apiRequest("/api/addresses")
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data?.detail || "Saved addresses unavailable.");
+        if (!active) return;
+        const rows = Array.isArray(data.addresses) ? data.addresses : [];
+        setSavedAddresses(rows);
+        const preferred = rows.find((row) => row.is_default) || rows[0];
+        if (preferred && !sessionStorage.getItem(storageKey)) {
+          applySavedAddress(preferred);
+        }
+      })
+      .catch((loadError) => {
+        if (active) setAddressesError(loadError.message || "Saved addresses unavailable.");
+      });
+    return () => {
+      active = false;
+    };
+  }, [storageKey]);
+
+  useEffect(() => {
+    const postal = String(address.postal_code || "").trim();
+    if (!/^[1-9]\d{5}$/.test(postal)) {
+      setServiceability(null);
+      return undefined;
+    }
+    let active = true;
+    const handle = window.setTimeout(() => {
+      apiRequest(`/api/addresses/serviceability?postal_code=${encodeURIComponent(postal)}`)
+        .then(async (response) => {
+          const data = await response.json().catch(() => null);
+          if (active && response.ok) setServiceability(data);
+        })
+        .catch(() => {
+          if (active) setServiceability(null);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(handle);
+    };
+  }, [address.postal_code]);
+
+  function applySavedAddress(row) {
+    const next = {
+      ...emptyAddress,
+      recipient_name: row.recipient_name || "",
+      phone: String(row.phone || "").replace(/^\+91/, ""),
+      house_building: row.house_building || "",
+      street_locality: row.street_locality || "",
+      landmark: row.landmark || "",
+      city: row.city || "",
+      state: row.state || "",
+      postal_code: row.postal_code || "",
+      delivery_instructions: row.delivery_instructions || "",
+    };
+    setAddress(next);
+    setSelectedSavedId(String(row.id));
+    setAddressLabel(row.label || "Home");
+    sessionStorage.setItem(storageKey, JSON.stringify(next));
+    setFieldErrors({});
+  }
+
   function updateAddress(field, value) {
     const next = { ...address, [field]: value };
     setAddress(next);
+    setSelectedSavedId("");
     sessionStorage.setItem(storageKey, JSON.stringify(next));
     setFieldErrors((current) => ({ ...current, [field]: undefined }));
   }
-  function submitOrder() {
+  async function submitOrder() {
     const errors = {};
     for (const [field, label, , required] of fields) {
       const value = address[field].trim();
@@ -2582,6 +3257,14 @@ export function CheckoutPage({
     if (address.delivery_instructions.length > 500)
       errors.delivery_instructions =
         "Instructions must be 500 characters or fewer.";
+    if (
+      serviceability?.zones_configured &&
+      serviceability?.serviceable === false
+    ) {
+      errors.postal_code =
+        serviceability.message ||
+        "This PIN is outside the currently configured delivery zones.";
+    }
     setFieldErrors(errors);
     if (Object.keys(errors).length) return;
     const normalizedPhone = `+91${digits}`;
@@ -2593,6 +3276,36 @@ export function CheckoutPage({
     );
     normalized.phone = normalizedPhone;
     normalized.postal_code = address.postal_code.trim();
+    if (saveAddressAfterOrder) {
+      try {
+        const response = await apiRequest("/api/addresses", {
+          method: "POST",
+          body: JSON.stringify({
+            label: addressLabel.trim() || "Home",
+            is_default: savedAddresses.length === 0,
+            address: normalized,
+          }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(
+            typeof data?.detail === "string"
+              ? data.detail
+              : "Address could not be saved.",
+          );
+        }
+        if (data.address) {
+          setSavedAddresses((current) => {
+            const without = current.filter((row) => row.id !== data.address.id);
+            return [data.address, ...without];
+          });
+          setSelectedSavedId(String(data.address.id));
+        }
+      } catch (saveError) {
+        setAddressesError(saveError.message || "Address could not be saved.");
+        return;
+      }
+    }
     onPlaceOrder({
       ...normalized,
       substitution_preference: substitutionPreference,
@@ -2624,6 +3337,176 @@ export function CheckoutPage({
               </div>
             </div>
             <h2>Delivery details</h2>
+            {addressesError && (
+              <p className="loyalty-note" role="status">
+                {addressesError}
+              </p>
+            )}
+            {savedAddresses.length > 0 && (
+              <div className="saved-address-controls">
+                <label className="sort-control saved-address-picker">
+                  <span>Saved address</span>
+                  <select
+                    aria-label="Choose a saved address"
+                    value={selectedSavedId}
+                    onChange={(event) => {
+                      const row = savedAddresses.find(
+                        (entry) => String(entry.id) === event.target.value,
+                      );
+                      if (row) applySavedAddress(row);
+                      else setSelectedSavedId("");
+                    }}
+                  >
+                    <option value="">Enter a new address</option>
+                    {savedAddresses.map((row) => (
+                      <option key={row.id} value={String(row.id)}>
+                        {row.label}
+                        {row.is_default ? " (default)" : ""} — {row.postal_code}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {selectedSavedId && (
+                  <div className="checkout-saved-address-actions">
+                    <button
+                      type="button"
+                      className="secondary-action"
+                      onClick={async () => {
+                        const phone = address.phone.replace(/[\s()-]/g, "");
+                        const digits = phone.startsWith("+91")
+                          ? phone.slice(3)
+                          : phone.startsWith("91") && phone.length === 12
+                            ? phone.slice(2)
+                            : phone;
+                        if (!/^[6-9]\d{9}$/.test(digits)) {
+                          setAddressesError("Enter a valid mobile number before updating.");
+                          return;
+                        }
+                        if (!/^[1-9]\d{5}$/.test(String(address.postal_code || "").trim())) {
+                          setAddressesError("Enter a valid PIN before updating.");
+                          return;
+                        }
+                        try {
+                          const normalized = Object.fromEntries(
+                            Object.entries(address).map(([key, value]) => [
+                              key,
+                              String(value || "").trim() || null,
+                            ]),
+                          );
+                          normalized.phone = `+91${digits}`;
+                          normalized.postal_code = String(address.postal_code).trim();
+                          const response = await apiRequest(
+                            `/api/addresses/${selectedSavedId}`,
+                            {
+                              method: "PATCH",
+                              body: JSON.stringify({
+                                label: addressLabel.trim() || "Home",
+                                address: normalized,
+                              }),
+                            },
+                          );
+                          const data = await response.json().catch(() => ({}));
+                          if (!response.ok) {
+                            throw new Error(
+                              typeof data?.detail === "string"
+                                ? data.detail
+                                : "Address could not be updated.",
+                            );
+                          }
+                          setSavedAddresses((current) =>
+                            current.map((row) =>
+                              String(row.id) === selectedSavedId ? data.address : row,
+                            ),
+                          );
+                          setAddressesError("");
+                        } catch (updateError) {
+                          setAddressesError(
+                            updateError.message || "Address could not be updated.",
+                          );
+                        }
+                      }}
+                    >
+                      Update saved address
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-action"
+                      disabled={
+                        savedAddresses.find(
+                          (row) => String(row.id) === selectedSavedId,
+                        )?.is_default
+                      }
+                      onClick={async () => {
+                        try {
+                          const response = await apiRequest(
+                            `/api/addresses/${selectedSavedId}`,
+                            {
+                              method: "PATCH",
+                              body: JSON.stringify({ is_default: true }),
+                            },
+                          );
+                          const data = await response.json().catch(() => ({}));
+                          if (!response.ok) {
+                            throw new Error(
+                              typeof data?.detail === "string"
+                                ? data.detail
+                                : "Default address could not be updated.",
+                            );
+                          }
+                          setSavedAddresses((current) =>
+                            current.map((row) => ({
+                              ...row,
+                              is_default: String(row.id) === selectedSavedId,
+                            })),
+                          );
+                          setAddressesError("");
+                        } catch (defaultError) {
+                          setAddressesError(
+                            defaultError.message ||
+                              "Default address could not be updated.",
+                          );
+                        }
+                      }}
+                    >
+                      Set as default
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-action"
+                      onClick={async () => {
+                        try {
+                          const response = await apiRequest(
+                            `/api/addresses/${selectedSavedId}`,
+                            { method: "DELETE" },
+                          );
+                          if (!response.ok && response.status !== 204) {
+                            const data = await response.json().catch(() => ({}));
+                            throw new Error(
+                              typeof data?.detail === "string"
+                                ? data.detail
+                                : "Address could not be deleted.",
+                            );
+                          }
+                          setSavedAddresses((current) =>
+                            current.filter(
+                              (row) => String(row.id) !== selectedSavedId,
+                            ),
+                          );
+                          setSelectedSavedId("");
+                          setAddressesError("");
+                        } catch (deleteError) {
+                          setAddressesError(
+                            deleteError.message || "Address could not be deleted.",
+                          );
+                        }
+                      }}
+                    >
+                      Delete saved address
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             <form
               className="delivery-address-form"
               onSubmit={(event) => {
@@ -2682,6 +3565,37 @@ export function CheckoutPage({
                   )}
                 </label>
               ))}
+              {serviceability && (
+                <p
+                  className={
+                    "loyalty-note" +
+                    (serviceability.serviceable === false ? " is-error" : "")
+                  }
+                  role="status"
+                >
+                  {serviceability.message}
+                </p>
+              )}
+              <label className="availability-filter" htmlFor="save-delivery-address">
+                <input
+                  id="save-delivery-address"
+                  type="checkbox"
+                  checked={saveAddressAfterOrder}
+                  onChange={(event) => setSaveAddressAfterOrder(event.target.checked)}
+                />{" "}
+                Save this address to my account
+              </label>
+              {saveAddressAfterOrder && (
+                <label htmlFor="delivery-address-label">
+                  Address label
+                  <input
+                    id="delivery-address-label"
+                    maxLength={40}
+                    value={addressLabel}
+                    onChange={(event) => setAddressLabel(event.target.value)}
+                  />
+                </label>
+              )}
               <label
                 className={fieldErrors.delivery_instructions ? "has-error" : ""}
                 htmlFor="delivery-instructions"
@@ -2822,10 +3736,16 @@ function orderItems(order) {
 export function OrderStatus({ status }) {
   const normalized = String(status || "").toLowerCase();
   const cancelled = normalized === "cancelled" || normalized === "canceled";
+  const paymentPending = normalized === "payment_pending";
+  const toneClass = cancelled
+    ? " is-cancelled"
+    : paymentPending
+      ? " is-payment-pending"
+      : "";
   return (
-    <span className={`order-status-badge${cancelled ? " is-cancelled" : ""}`}>
+    <span className={`order-status-badge${toneClass}`}>
       <span />
-      {status || "Status unavailable"}
+      {formatOrderStatusLabel(status)}
     </span>
   );
 }
@@ -2836,7 +3756,9 @@ export function OrderCard({
   onReorder,
   onCancel,
   cancelling,
+  reordering = false,
 }) {
+  const extraItemCount = Math.max(0, orderItems(order).length - 3);
   return (
     <article className="order-card">
       <div className="order-card-top">
@@ -2852,6 +3774,9 @@ export function OrderCard({
             {order.order_id}
             <ChevronRight size={15} />
           </button>
+          {order.restaurant_name && (
+            <p className="order-restaurant-name">{order.restaurant_name}</p>
+          )}
         </div>
         <OrderStatus status={order.status} />
       </div>
@@ -2864,6 +3789,9 @@ export function OrderCard({
               {item.quantity ? ` × ${item.quantity}` : ""}
             </span>
           ))}
+        {extraItemCount > 0 && (
+          <span>+{extraItemCount} more</span>
+        )}
       </div>
       {order.delivery_address && (
         <p className="order-address-summary">
@@ -2893,11 +3821,12 @@ export function OrderCard({
         <button
           className="text-action"
           type="button"
+          disabled={reordering}
           onClick={() => onReorder(order.order_id)}
         >
-          Reorder with FoodAI
+          {reordering ? "Preparing reorder…" : "Reorder"}
         </button>
-        {String(order.status).toLowerCase() === "confirmed" && (
+        {canCustomerCancelOrder(order) && (
           <button
             className="cancel-order"
             type="button"
@@ -2917,6 +3846,7 @@ export function OrdersPage({
   onReorder,
   onCancel,
   cancellingId,
+  reorderingId = null,
   actionError = "",
 }) {
   const [orders, setOrders] = useState([]);
@@ -3021,6 +3951,7 @@ export function OrdersPage({
               onReorder={onReorder}
               onCancel={cancelFromHistory}
               cancelling={cancellingId === order.order_id}
+              reordering={reorderingId === order.order_id}
             />
           ))}
         </div>
@@ -3143,6 +4074,7 @@ export function OrderConfirmationPage({
     String(order.status).toLowerCase(),
   );
   const confirmed = String(order.status).toLowerCase() === "confirmed";
+  const cancellable = canCustomerCancelOrder(order);
   const timeline = Array.isArray(order.timeline) ? order.timeline : [];
   const deliveryStatuses = new Set([
     "assigned_to_delivery",
@@ -3182,17 +4114,40 @@ export function OrderConfirmationPage({
       {order.payment_method === "online" && (
         <section className="order-detail-card" aria-label="Payment status">
           <p className="eyebrow">PAYMENT</p>
-          <h2>{String(payment?.payment_status || order.payment_status || "pending").replaceAll("_", " ")}</h2>
-          {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
-          {payment?.attempts?.length > 0 && <div aria-label="Payment attempt history">{payment.attempts.map((attempt) => <p key={attempt.id}>Attempt {attempt.id}: {attempt.status} · {attempt.amount} {payment.currency}</p>)}</div>}
-          {payment?.refunds?.length > 0 && <div aria-label="Refund status"><h3>Refund history</h3>{payment.refunds.map((refund) => <p key={refund.id}>Refund {refund.id}: {refund.status} · {refund.amount} {refund.currency}</p>)}</div>}
-          {order.status === "payment_pending" && payment?.payment_status !== "paid" && payment?.provider !== "test" && (
-            <button className="primary-action" type="button" onClick={onStartPayment} disabled={paymentLoading}>
-              {paymentLoading ? "Preparing payment…" : payment?.attempts?.length ? "Retry payment" : "Pay securely"}
-            </button>
+          <h2>{formatOrderStatusLabel(payment?.payment_status || order.payment_status || "pending")}</h2>
+          {cancelled && (
+            <p className="cart-summary-note">
+              Cancellation does not mean a refund is finished. Use the refund history below for the latest settlement state.
+            </p>
           )}
-          {payment?.provider === "test" && order.status === "payment_pending" && payment?.payment_status !== "paid" && (
-            <button className="secondary-action" type="button" onClick={() => onTestPayment?.(true)} disabled={paymentLoading}>Complete sandbox payment</button>
+          {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
+          {payment?.attempts?.length > 0 && <div aria-label="Payment attempt history">{payment.attempts.map((attempt) => <p key={attempt.id}>Attempt {attempt.id}: {formatOrderStatusLabel(attempt.status)} · {attempt.amount} {payment.currency}</p>)}</div>}
+          {payment?.refunds?.length > 0 && (
+            <div aria-label="Refund status">
+              <h3>Refund history</h3>
+              {payment.refunds.map((refund) => (
+                <p key={refund.id}>
+                  Refund {refund.id}: {formatOrderStatusLabel(refund.status)} · {refund.amount} {refund.currency}
+                  {String(refund.status).toLowerCase() === "pending" ? " (not completed yet)" : ""}
+                </p>
+              ))}
+            </div>
+          )}
+          {order.status === "payment_pending" && payment?.payment_status !== "paid" && (
+            payment?.provider === "test" ? (
+              <>
+                <button className="primary-action" type="button" onClick={onStartPayment} disabled={paymentLoading}>
+                  {paymentLoading ? "Preparing payment…" : payment?.provider_order_id ? "Refresh sandbox payment" : "Start sandbox payment"}
+                </button>
+                <button className="secondary-action" type="button" onClick={() => onTestPayment?.(true)} disabled={paymentLoading || !payment?.provider_order_id}>
+                  Complete sandbox payment
+                </button>
+              </>
+            ) : (
+              <button className="primary-action" type="button" onClick={onStartPayment} disabled={paymentLoading}>
+                {paymentLoading ? "Preparing payment…" : payment?.attempts?.length ? "Retry payment" : "Pay securely"}
+              </button>
+            )
           )}
         </section>
       )}
@@ -3303,7 +4258,7 @@ export function OrderConfirmationPage({
                 <li key={`${event.status}-${event.at || index}`}>
                   <span className="order-timeline-marker" />
                   <div>
-                    <strong>{String(event.status).replaceAll("_", " ")}</strong>
+                    <strong>{formatOrderStatusLabel(event.status)}</strong>
                     {event.at && (
                       <time dateTime={event.at}>
                         {new Date(event.at).toLocaleString()}
@@ -3325,10 +4280,11 @@ export function OrderConfirmationPage({
             <span>
               {item.quantity || 1} ×{" "}
               {item.title || item.item_title || item.name || "Menu item"}
+              {item.variation?.name ? ` (${item.variation.name})` : ""}
             </span>
             <strong>
               {formatCurrency(
-                Number(item.base_price || item.price || 0) *
+                Number(item.base_price || item.unit_price || item.price || 0) *
                   Number(item.quantity || 1),
               )}
             </strong>
@@ -3344,15 +4300,21 @@ export function OrderConfirmationPage({
             <strong>−{formatCurrency(order.discount_amount)}</strong>
           </div>
         )}
+        {Number(order.loyalty_discount_amount) > 0 && (
+          <div className="cart-total detail-total">
+            <span>Loyalty discount</span>
+            <strong>−{formatCurrency(order.loyalty_discount_amount)}</strong>
+          </div>
+        )}
         <div className="cart-total detail-total">
           <span>Order total (before restaurant charges)</span>
           <strong>{formatCurrency(order.final_total ?? order.subtotal)}</strong>
         </div>
         <p className="cart-summary-note">
           This is the item total after the displayed coupon discount. Delivery
-          charges and payment are not handled by this checkout.
+          charges and taxes are confirmed by the restaurant before final settlement.
         </p>
-        {confirmed && (
+        {cancellable && (
           <button
             className="cancel-order"
             type="button"
@@ -3386,6 +4348,7 @@ export function OrderConfirmationPage({
 
 export function AssistantPage({
   restaurant,
+  restaurantMetadata = null,
   messages,
   input,
   setInput,
@@ -3403,6 +4366,12 @@ export function AssistantPage({
   const messagesRef = useRef(null);
   const [addressForm, setAddressForm] = useState({});
   const [addressSaving, setAddressSaving] = useState(false);
+  const itemCount = Number(restaurantMetadata?.item_count);
+  const isDemoListing = restaurantMetadata?.listing_type === "demo";
+  const catalogEmpty = Number.isFinite(itemCount)
+    ? itemCount === 0
+    : Array.isArray(restaurantMetadata?.items) &&
+      restaurantMetadata.items.length === 0;
 
   useEffect(() => {
     const container = messagesRef.current;
@@ -3440,7 +4409,11 @@ export function AssistantPage({
         kicker={`FOODAI · ${restaurant.toUpperCase()}`}
         title="What sounds good?"
       >
-        Ask about dishes, ingredients, or ideas for your next meal.
+        {catalogEmpty
+          ? isDemoListing
+            ? "This restaurant is a discovery listing without a verified menu yet. FoodAI will not invent dishes for it."
+            : "This restaurant’s catalog currently has no dishes. Ask FoodAI, or choose another restaurant."
+          : "Ask about dishes, ingredients, or ideas from this restaurant’s live menu."}
       </PageHeading>
       <div className="assistant-workspace">
         <div className="assistant-welcome">
@@ -3449,8 +4422,11 @@ export function AssistantPage({
           </span>
           <h2>Your food assistant</h2>
           <p>
-            FoodAI can help you explore the restaurant’s menu using your
-            conversation and preferences.
+            {catalogEmpty
+              ? isDemoListing
+                ? `${restaurant} has no orderable menu items in FoodAI yet. Suggested prompts will explain that limitation instead of inventing dishes.`
+                : `${restaurant} returned an empty menu. FoodAI only answers from real catalog data.`
+              : `FoodAI helps you explore ${restaurant}’s menu using this conversation. Recommendations stay limited to this restaurant’s current catalog.`}
           </p>
           <div className="assistant-prompts">
             <button
@@ -3695,6 +4671,8 @@ export function AssistantPage({
               onChange={(event) => setInput(event.target.value)}
               placeholder="Ask me what you’d like..."
               disabled={sending}
+              maxLength={2000}
+              autoComplete="off"
             />
             <button
               type="submit"
@@ -3724,11 +4702,11 @@ export function ProfilePage({ user, onSignOut }) {
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   const fields = [
-    ["cuisine_preference", "Cuisine preference", "e.g. South Indian, Thai"],
-    ["spice_level", "Spice level", "e.g. mild, medium, hot"],
-    ["dietary_preference", "Dietary preference", "e.g. vegetarian, vegan"],
-    ["meal_preference", "Meal preference", "e.g. lunch, dinner"],
-    ["notes", "Other notes", "Anything else you would like FoodAI to remember"],
+    ["cuisine_preference", "Cuisine preference", "e.g. South Indian, Thai", 100, "text"],
+    ["spice_level", "Spice level", "e.g. mild, medium, hot", 32, "text"],
+    ["dietary_preference", "Dietary preference", "e.g. vegetarian, vegan", 100, "text"],
+    ["meal_preference", "Meal preference", "e.g. lunch, dinner", 100, "text"],
+    ["notes", "Other notes", "Anything else you would like FoodAI to remember", 2000, "textarea"],
   ];
 
   useEffect(() => {
@@ -3765,25 +4743,37 @@ export function ProfilePage({ user, onSignOut }) {
 
   async function savePreferences(event) {
     event.preventDefault();
+    if (saving) return;
     setSaving(true);
     setMessage("");
     try {
       const payload = Object.fromEntries(
         fields
-          .map(([key]) => [key, String(preferences?.[key] || "").trim()])
+          .map(([key, , , maxLength]) => {
+            const value = String(preferences?.[key] || "").trim().slice(0, maxLength);
+            return [key, value];
+          })
           .filter(([, value]) => value),
       );
+      if (!Object.keys(payload).length) {
+        setMessage("Enter at least one preference before saving.");
+        return;
+      }
       const response = await apiRequest("/api/preferences", {
         method: "PATCH",
         body: JSON.stringify(payload),
       });
-      const data = await response.json();
-      if (!response.ok)
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : "Preferences could not be saved.",
-        );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = data?.detail;
+        const detailMessage =
+          typeof detail === "string"
+            ? detail
+            : Array.isArray(detail)
+              ? detail.map((item) => item?.msg || item).filter(Boolean).join(" ")
+              : null;
+        throw new Error(detailMessage || "Preferences could not be saved.");
+      }
       const persisted = data.preferences || {};
       setPreferences(persisted);
       setSavedPreferences(persisted);
@@ -3880,21 +4870,37 @@ export function ProfilePage({ user, onSignOut }) {
                 Preparing your preference form...
               </div>
             ) : (
-              fields.map(([key, label, placeholder]) => (
-                <label className="preference-field" key={key}>
-                  <span>{label}</span>
-                  <input
-                    value={preferences?.[key] || ""}
-                    placeholder={placeholder}
-                    onChange={(event) =>
-                      setPreferences((current) => ({
-                        ...current,
-                        [key]: event.target.value,
-                      }))
-                    }
-                  />
-                </label>
-              ))
+              fields.map(([key, label, placeholder, maxLength, control]) => {
+                const inputId = `profile-${key}`;
+                const common = {
+                  id: inputId,
+                  name: key,
+                  value: preferences?.[key] || "",
+                  placeholder,
+                  maxLength,
+                  autoComplete: "off",
+                  onChange: (event) =>
+                    setPreferences((current) => ({
+                      ...current,
+                      [key]: event.target.value,
+                    })),
+                };
+                return (
+                  <label className="preference-field" key={key} htmlFor={inputId}>
+                    <span>
+                      {label}
+                      <small className="preference-counter">
+                        {String(preferences?.[key] || "").length}/{maxLength}
+                      </small>
+                    </span>
+                    {control === "textarea" ? (
+                      <textarea {...common} rows={4} />
+                    ) : (
+                      <input {...common} type="text" />
+                    )}
+                  </label>
+                );
+              })
             )}
             {message && (
               <p
@@ -3919,7 +4925,7 @@ export function ProfilePage({ user, onSignOut }) {
               type="submit"
               disabled={loading || saving || Boolean(loadError)}
             >
-              {saving ? "Saving..." : "Save preferences"}
+              {saving ? "Saving…" : "Save preferences"}
             </button>
           </form>
         </div>

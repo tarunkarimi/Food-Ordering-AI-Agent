@@ -40,15 +40,29 @@ def _menu_url(subdomain: str) -> str:
     return f"{config.MENU_BACKEND_URL.rstrip('/')}/?subdomain={subdomain}"
 
 
+def _e2e_internal_menu_access_enabled() -> bool:
+    """Disposable E2E only — never a customer-facing bypass."""
+    import os
+
+    return os.environ.get("FOODAI_E2E_INTERNAL_CATALOG", "").strip() == "1"
+
+
 def _fetch_menu_response(subdomain: str) -> tuple[dict | None, str | None]:
     """Fetch a menu only when its envelope confirms the requested tenant."""
     if not isinstance(subdomain, str) or not subdomain.strip():
         return None, "A valid restaurant identity is required to load the menu."
     requested = subdomain.strip()
     try:
+        params = {"subdomain": requested}
+        headers = {}
+        if _e2e_internal_menu_access_enabled():
+            params["include_internal"] = "true"
+            headers = menu_service_headers()
         response = request_read_with_retry(
             lambda: requests.get(
-                _menu_url(requested),
+                f"{config.MENU_BACKEND_URL.rstrip('/')}/",
+                params=params,
+                headers=headers or None,
                 timeout=config.DOWNSTREAM_REQUEST_TIMEOUT_SECONDS,
             )
         )
@@ -343,10 +357,37 @@ def get_menu(
 ):
     """Provide the latest up-to-date menu."""
 
-    items, error = _fetch_menu_items(state)
+    tenant = state.get("subdomain") if isinstance(state, dict) else None
+    menu, error = _fetch_menu_response(tenant)
 
     if error:
         return ToolMessage(error, tool_call_id=tool_call_id)
+
+    items = menu.get("items") if isinstance(menu, dict) else []
+    if not isinstance(items, list):
+        return ToolMessage(
+            "The menu service returned an invalid response. Please try again.",
+            tool_call_id=tool_call_id,
+        )
+
+    if not items:
+        restaurant = str(state.get("restaurant_name") or menu.get("restaurant_name") or "this restaurant")
+        listing_type = menu.get("listing_type")
+        detail = (
+            f"{restaurant} is a discovery listing without a verified orderable menu yet."
+            if listing_type == "demo"
+            else f"{restaurant} currently has no dishes on its FoodAI menu."
+        )
+        return {
+            "items": [],
+            "item_count": 0,
+            "listing_type": listing_type,
+            "subdomain": menu.get("subdomain") or tenant,
+            "message": (
+                f"{detail} Do not invent dishes, prices, or ingredients. "
+                "Tell the customer honestly that no menu items are available."
+            ),
+        }
 
     return items
 

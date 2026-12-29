@@ -1,12 +1,10 @@
 ﻿import { test, expect } from "@playwright/test";
 
-test("reorder with AI sends the previous order through the AI chat flow", async ({
+test("reorder validates current menu prices and opens the cart for review", async ({
   page,
 }) => {
   const unexpectedRequests = [];
   const orderId = "TEST-REORDER-001";
-  const assistantMessage =
-    "I prepared your previous order in your current cart using today's menu and prices.";
 
   await page.addInitScript(() => {
     localStorage.setItem("food_agent_access_token", "test-token");
@@ -40,6 +38,59 @@ test("reorder with AI sends the previous order through the AI chat flow", async 
   });
 
   await page.route("**/api/orders*", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+
+    if (
+      request.method() === "POST" &&
+      url.pathname === `/api/orders/${orderId}/reorder`
+    ) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: true,
+          order_id: orderId,
+          restaurant_name: "Test Restaurant",
+          subdomain: "test",
+          status: "confirmed",
+          items: [
+            {
+              item_key: "chicken-biryani|regular",
+              item_id: "chicken-biryani",
+              title: "Chicken Biryani",
+              quantity: 2,
+              unit_price: 12.5,
+              variation_id: "regular",
+              variation_name: "Regular",
+              variation_price: 12.5,
+              base_price: 12.5,
+              variation: { id: "regular", name: "Regular", price: 12.5 },
+            },
+          ],
+          cart: {
+            id: 91,
+            restaurant_name: "Test Restaurant",
+            subdomain: "test",
+            total: 25,
+            items: [
+              {
+                id: 1,
+                item_key: "chicken-biryani|regular",
+                item_id: "chicken-biryani",
+                title: "Chicken Biryani",
+                quantity: 2,
+                unit_price: 12.5,
+                variation: { id: "regular", name: "Regular", price: 12.5 },
+                line_total: 25,
+              },
+            ],
+          },
+        }),
+      });
+      return;
+    }
+
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -48,7 +99,10 @@ test("reorder with AI sends the previous order through the AI chat flow", async 
           {
             order_id: orderId,
             status: "confirmed",
+            restaurant_name: "Test Restaurant",
+            subdomain: "test",
             created_at: "2026-09-08T10:00:00Z",
+            final_total: 25,
             items: [
               {
                 title: "Chicken Biryani",
@@ -65,31 +119,11 @@ test("reorder with AI sends the previous order through the AI chat flow", async 
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify([
-        {
-          cart: {
-            items: [],
-          },
+      body: JSON.stringify({
+        cart: {
+          items: [],
         },
-      ]),
-    });
-  });
-
-  await page.route("**/api/chats/orders*", async (route) => {
-    const request = route.request();
-    const body = request.postDataJSON();
-
-    expect(body.user_message).toBe(`Reorder order ${orderId}`);
-    expect(body.session_id).toBe("reorder-e2e-session");
-
-    const sseBody =
-      `data: ${JSON.stringify({ content: assistantMessage })}\n\n` +
-      "data: [DONE]\n\n";
-
-    await route.fulfill({
-      status: 200,
-      contentType: "text/event-stream",
-      body: sseBody,
+      }),
     });
   });
 
@@ -100,7 +134,14 @@ test("reorder with AI sends the previous order through the AI chat flow", async 
       body: JSON.stringify({
         restaurant_name: "Test Restaurant",
         subdomain: "test",
-        items: [],
+        items: [
+          {
+            id: "chicken-biryani",
+            title: "Chicken Biryani",
+            base_price: 12.5,
+            variations: [{ id: "regular", name: "Regular", price: 12.5 }],
+          },
+        ],
       }),
     });
   });
@@ -111,14 +152,14 @@ test("reorder with AI sends the previous order through the AI chat flow", async 
 
   await expect(page.getByText(orderId)).toBeVisible();
 
-  await page.getByRole("button", {
-    name: "Reorder with FoodAI",
-  }).click();
+  await page.getByRole("button", { name: "Reorder", exact: true }).click();
 
+  await expect(page).toHaveURL(/\/cart$/);
+  await expect(page.getByText("Chicken Biryani")).toBeVisible();
   await expect(
-    page.getByText(`Reorder order ${orderId}`)
+    page.getByText(/today's menu and prices/i)
   ).toBeVisible();
-
-  await expect(page.getByText(assistantMessage)).toBeVisible();
-  expect(unexpectedRequests).toEqual([]);
+  expect(
+    unexpectedRequests.filter((entry) => entry.includes("/api/chats/orders"))
+  ).toEqual([]);
 });

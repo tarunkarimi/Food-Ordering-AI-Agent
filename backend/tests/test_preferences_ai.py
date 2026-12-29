@@ -253,7 +253,18 @@ def test_preferences_can_be_used_in_ai_roundtrip():
     )()
 
     with (
-        patch("src.agents.nodes.chatbot._model_with_tools", fake_model),
+        patch(
+            "src.agents.nodes.chatbot._invoke_model_with_tools",
+            return_value=model_response,
+        ),
+        patch(
+            "src.agents.nodes.chatbot._google_api_key_configured",
+            return_value=True,
+        ),
+        patch(
+            "src.agents.nodes.chatbot._fetch_menu_items",
+            return_value=([{"id": 1, "title": "Idli"}], None),
+        ),
         patch("src.agents.nodes.chatbot._persist_cart") as persist_cart,
     ):
         result = chatbot(state)
@@ -276,16 +287,19 @@ def test_preference_read_does_not_modify_cart():
         tool_calls=[],
     )
 
-    fake_model = type(
-        "FakeModel",
-        (),
-        {
-            "invoke": lambda self, messages: model_response,
-        },
-    )()
-
     with (
-        patch("src.agents.nodes.chatbot._model_with_tools", fake_model),
+        patch(
+            "src.agents.nodes.chatbot._invoke_model_with_tools",
+            return_value=model_response,
+        ),
+        patch(
+            "src.agents.nodes.chatbot._google_api_key_configured",
+            return_value=True,
+        ),
+        patch(
+            "src.agents.nodes.chatbot._fetch_menu_items",
+            return_value=([{"id": 1, "title": "Idli"}], None),
+        ),
         patch("src.agents.nodes.chatbot._persist_cart") as persist_cart,
     ):
         result = chatbot(state)

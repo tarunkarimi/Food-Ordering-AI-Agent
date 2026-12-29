@@ -8,32 +8,56 @@ const FOOD_IMAGES_BY_ID = {
   "item-003": "/images/food/masala-dosa.jpg",
   "item-004": "/images/food/veg-fried-rice.jpg",
   "item-005": "/images/food/chicken-65.jpg",
+  "manual-biryani": "/images/food/chicken-biryani.jpg",
+  "manual-paneer": "/images/food/paneer-butter-masala.jpg",
+  "manual-dosa": "/images/food/masala-dosa.jpg",
+  "manual-milk": "/images/food/indian-meal.jpg",
+  "manual-rice": "/images/food/veg-fried-rice.jpg",
+  "manual-apples": "/images/food/indian-meal.jpg",
+  "manual-oil": "/images/food/indian-meal.jpg",
 };
 
+const FOOD_IMAGE_TITLE_RULES = [
+  { match: /biryani/i, url: "/images/food/chicken-biryani.jpg" },
+  { match: /paneer|butter\s*masala/i, url: "/images/food/paneer-butter-masala.jpg" },
+  { match: /dosa/i, url: "/images/food/masala-dosa.jpg" },
+  { match: /fried\s*rice|\brice\b/i, url: "/images/food/veg-fried-rice.jpg" },
+  { match: /chicken\s*65|65/i, url: "/images/food/chicken-65.jpg" },
+];
+
+const FOOD_IMAGE_FALLBACK = "/images/food/indian-meal.jpg";
+
+function sanitizeImageCandidate(candidate) {
+  if (typeof candidate !== "string" || !candidate.trim()) return "";
+  const value = candidate.trim();
+  if (value.startsWith("/") && !value.startsWith("//")) return value;
+  try {
+    const url = new URL(value, window.location.origin);
+    const sameOrigin = url.origin === window.location.origin;
+    if ((url.protocol === "https:" || sameOrigin) && !url.username && !url.password) {
+      return url.href;
+    }
+  } catch {
+    // Ignore invalid image URLs.
+  }
+  return "";
+}
+
+function resolveCatalogImage(item) {
+  const itemId = String(item?.id || item?.item_id || "");
+  if (FOOD_IMAGES_BY_ID[itemId]) return FOOD_IMAGES_BY_ID[itemId];
+  const title = String(item?.title || item?.name || "");
+  for (const rule of FOOD_IMAGE_TITLE_RULES) {
+    if (rule.match.test(title) || rule.match.test(itemId)) return rule.url;
+  }
+  return FOOD_IMAGE_FALLBACK;
+}
+
 function getMenuImageSource(item) {
-  const itemId = String(item?.id || "");
-  const mappedImage = FOOD_IMAGES_BY_ID[itemId];
   const image = item?.image;
   const candidate = item?.image_url || item?.imageUrl || item?.photo_url || item?.thumbnail_url ||
     (typeof image === "string" ? image : image?.url);
-  let verifiedCandidate = "";
-  if (typeof candidate === "string" && candidate.trim()) {
-    const value = candidate.trim();
-    if (value.startsWith("/") && !value.startsWith("//")) {
-      verifiedCandidate = value;
-    } else {
-      try {
-        const url = new URL(value, window.location.origin);
-        const sameOrigin = url.origin === window.location.origin;
-        if ((url.protocol === "https:" || sameOrigin) && !url.username && !url.password) {
-          verifiedCandidate = url.href;
-        }
-      } catch {
-        // Ignore invalid image URLs and show the unavailable-image state.
-      }
-    }
-  }
-  return verifiedCandidate || mappedImage || "";
+  return sanitizeImageCandidate(candidate) || resolveCatalogImage(item);
 }
 
 export function FoodImage({ item, variant = "card" }) {
@@ -54,24 +78,71 @@ export function FoodImage({ item, variant = "card" }) {
   );
 }
 
-export function SearchBar({ value, onChange, onSubmit, placeholder = "Search dishes or ingredients", label = "Search menu" }) {
+export function SearchBar({
+  value,
+  onChange,
+  onSubmit,
+  placeholder = "Search dishes or ingredients",
+  label = "Search menu",
+  inputId = "catalog-search",
+  onFocus,
+  onBlur,
+  autoComplete = "off",
+}) {
   return (
-    <form className="catalog-search" onSubmit={(event) => { event.preventDefault(); onSubmit?.(); }}>
+    <form className="catalog-search" role="search" onSubmit={(event) => { event.preventDefault(); onSubmit?.(); }}>
       <Search size={18} aria-hidden="true" />
-      <label className="visually-hidden" htmlFor="catalog-search">{label}</label>
-      <input id="catalog-search" type="search" value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} />
-      {value && <button type="button" className="search-clear" aria-label="Clear search" onClick={() => onChange("")}><X size={15} /></button>}
+      <label className="visually-hidden" htmlFor={inputId}>{label}</label>
+      {/* type=search keeps mobile search keyboards; native clear is suppressed in CSS so only the React clear control remains. */}
+      <input
+        id={inputId}
+        type="search"
+        enterKeyHint="search"
+        autoComplete={autoComplete}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        onFocus={onFocus}
+        onBlur={onBlur}
+        placeholder={placeholder}
+      />
+      {value ? (
+        <button
+          type="button"
+          className="search-clear"
+          aria-label="Clear search"
+          onClick={() => onChange("")}
+        >
+          <X size={15} aria-hidden="true" />
+        </button>
+      ) : null}
     </form>
   );
 }
 
-export function CategoryNavigation({ categories, selected, onSelect }) {
+export function CategoryNavigation({
+  categories,
+  selected,
+  onSelect,
+  allLabel = "All",
+  ariaLabel = "Filter by category",
+}) {
   if (categories.length < 2) return null;
   return (
-    <div className="category-list" role="group" aria-label="Filter by category">
-      {categories.map((category) => (
-        <button key={category} type="button" className={`category-chip${selected === category ? " is-selected" : ""}`} aria-pressed={selected === category} onClick={() => onSelect(category)}>{category}</button>
-      ))}
+    <div className="category-list" role="group" aria-label={ariaLabel}>
+      {categories.map((category) => {
+        const label = category === "All" ? allLabel : category;
+        return (
+          <button
+            key={category}
+            type="button"
+            className={`category-chip${selected === category ? " is-selected" : ""}`}
+            aria-pressed={selected === category}
+            onClick={() => onSelect(category)}
+          >
+            {label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -93,29 +164,36 @@ export function FoodCard({ item, onDetails, onAdd, animationIndex = 0, addPendin
 
   useEffect(() => {
     const card = cardRef.current;
-    if (!card) return undefined;
+    if (!card || revealed) return undefined;
     const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
-    if (motionPreference.matches || !("IntersectionObserver" in window)) return undefined;
+    if (motionPreference.matches || !("IntersectionObserver" in window)) {
+      setRevealed(true);
+      return undefined;
+    }
+    const reveal = () => setRevealed(true);
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
-      setRevealed(true);
+      reveal();
       observer.disconnect();
-    }, { threshold: 0.08, rootMargin: "0px 0px -4% 0px" });
+    }, { threshold: 0.01, rootMargin: "48px 0px 48px 0px" });
     const revealForReducedMotion = (event) => {
       if (!event.matches) return;
-      setRevealed(true);
+      reveal();
       observer.disconnect();
     };
     motionPreference.addEventListener?.("change", revealForReducedMotion);
     observer.observe(card);
+    // Never leave menu cards permanently hidden if the observer misses.
+    const fallback = window.setTimeout(reveal, 750);
     return () => {
+      window.clearTimeout(fallback);
       observer.disconnect();
       motionPreference.removeEventListener?.("change", revealForReducedMotion);
     };
-  }, [item.id]);
+  }, [item.id, revealed]);
 
   return (
-    <article ref={cardRef} className={`food-card${revealed ? " is-revealed" : ""}`} inert={!revealed} key={item.id} style={{ "--card-delay": `${Math.min(animationIndex * 65, 325)}ms` }}>
+    <article ref={cardRef} className={`food-card${revealed ? " is-revealed" : ""}`} key={item.id} style={{ "--card-delay": `${Math.min(animationIndex * 65, 325)}ms` }}>
       <div className="food-card-media">
         <FoodImage item={item} />
         <div className="food-card-badges">
@@ -134,7 +212,12 @@ export function FoodCard({ item, onDetails, onAdd, animationIndex = 0, addPendin
         <p className="food-description">{item.description || "Details and ingredients are available from the restaurant."}</p>
         <div className="food-bottom">
           <div className="food-price"><span>{variations.length ? "From" : "Price"}</span><strong>{formatCurrency(price)}</strong></div>
-          <button className={`add-button${added ? " is-added" : ""}`} type="button" onClick={async () => { const result = await onAdd(item); if (result) setAdded(true); }} disabled={!available || added || addPending} aria-label={available ? (added ? "Added to cart" : addPending ? "Adding to cart" : "Add") : `${item.title} unavailable`} aria-busy={addPending || undefined}>{added ? <Check size={16} /> : addPending ? <Loader2 className="spin" size={16} /> : <Plus size={16} />}<span>{added ? "Added" : addPending ? "Adding" : "Add"}</span></button>
+          <button className={`add-button${added ? " is-added" : ""}`} type="button" onClick={async () => {
+            const result = await onAdd(item);
+            if (!result) return;
+            setAdded(true);
+            window.setTimeout(() => setAdded(false), 900);
+          }} disabled={!available || addPending} aria-label={available ? (addPending ? "Adding to cart" : added ? "Added to cart" : "Add") : `${item.title} unavailable`} aria-busy={addPending || undefined}>{added ? <Check size={16} /> : addPending ? <Loader2 className="spin" size={16} /> : <Plus size={16} />}<span>{added ? "Added" : addPending ? "Adding" : "Add"}</span></button>
         </div>
       </div>
     </article>

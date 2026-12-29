@@ -7,7 +7,6 @@ import phonenumbers
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import (
     BaseModel,
-    EmailStr,
     Field,
     model_validator,
 )
@@ -16,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from src.db.database import get_db
 from src.db.models import User, UserSession, UserVerificationCode
+from src.security.account_email import AccountEmail
 from src.security.otp import generate_otp, hash_otp, verify_otp
 from src.security.passwords import DUMMY_PASSWORD_HASH, hash_password, verify_password
 from src.security.otp_policy import (
@@ -153,7 +153,7 @@ def _rollback_signup_transaction(db: Session, *, stage: str) -> bool:
 class SignupRequest(BaseModel):
     """Signup request."""
 
-    email: EmailStr | None = None
+    email: AccountEmail | None = None
 
     phone: str | None = Field(
         default=None,
@@ -182,7 +182,7 @@ class SignupResponse(BaseModel):
     """Signup response."""
 
     id: int
-    email: EmailStr | None
+    email: AccountEmail | None
     phone: str | None
     email_verified: bool
     phone_verified: bool
@@ -192,7 +192,7 @@ class SignupResponse(BaseModel):
 class LoginRequest(BaseModel):
     """Password login request."""
 
-    email: EmailStr | None = None
+    email: AccountEmail | None = None
 
     phone: str | None = Field(
         default=None,
@@ -221,7 +221,7 @@ class AuthUserResponse(BaseModel):
     """Authenticated user information."""
 
     id: int
-    email: EmailStr | None
+    email: AccountEmail | None
     phone: str | None
     email_verified: bool
     phone_verified: bool
@@ -248,7 +248,7 @@ class VerifyLoginOTPResponse(BaseModel):
 class LoginOTPRequest(BaseModel):
     """Request to generate a login OTP."""
 
-    email: EmailStr | None = None
+    email: AccountEmail | None = None
 
     phone: str | None = Field(
         default=None,
@@ -276,7 +276,7 @@ class LoginOTPResponse(BaseModel):
 class VerifyLoginOTPRequest(BaseModel):
     """Verify a login OTP."""
 
-    email: EmailStr | None = None
+    email: AccountEmail | None = None
 
     phone: str | None = Field(
         default=None,
@@ -304,7 +304,7 @@ class VerifyLoginOTPRequest(BaseModel):
 class PasswordResetRequest(BaseModel):
     """Request a password-reset OTP."""
 
-    email: EmailStr | None = None
+    email: AccountEmail | None = None
     phone: str | None = Field(default=None, min_length=7, max_length=32)
 
     @model_validator(mode="after")
@@ -319,7 +319,7 @@ class PasswordResetRequest(BaseModel):
 class PasswordResetVerifyRequest(BaseModel):
     """Verify a password-reset OTP before allowing password replacement."""
 
-    email: EmailStr | None = None
+    email: AccountEmail | None = None
     phone: str | None = Field(default=None, min_length=7, max_length=32)
     code: str = Field(
         ...,
@@ -347,7 +347,7 @@ class PasswordResetVerifyResponse(BaseModel):
 class PasswordResetCompleteRequest(BaseModel):
     """Complete a password reset with an OTP."""
 
-    email: EmailStr | None = None
+    email: AccountEmail | None = None
     phone: str | None = Field(default=None, min_length=7, max_length=32)
     code: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
     new_password: str = Field(..., min_length=12, max_length=128)

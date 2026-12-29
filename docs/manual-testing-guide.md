@@ -22,6 +22,8 @@ Enter a temporary password of at least 12 characters when prompted. The password
 
 Login identities (all use the password entered at startup): `manual-customer@example.test`, `manual-restaurant@example.test`, `manual-grocery@example.test`, `manual-delivery@example.test`, `manual-admin@example.test`. Roles are customer, restaurant owner/partner scoped to `manual-restaurant`, grocery owner/partner scoped to `manual-grocery`, approved delivery partner, and administrator respectively. All identities and products are clearly synthetic. The administrator assignment is only attached to the synthetic admin identity.
 
+Signup verification in this local workflow uses `OTP_LOCAL_DELIVERY=true` (development only). Codes are written to `%LOCALAPPDATA%\Temp\foodai-manual-test\otp-mailbox.json` and are never returned by the public API or written to application logs. Production rejects this flag. When real SMTP/Twilio credentials are configured they take precedence over the local mailbox.
+
 Seeded browsing data includes multiple products and menu items, one unavailable grocery product, inventory quantities, and `ask_customer` substitution policies. The existing `test` restaurant fixture remains available. Orders, support requests, notifications and financial records should be created through the application workflows during the test; seed setup does not fabricate historical orders or financial totals.
 
 Stop only the service processes started by this workflow:
@@ -52,7 +54,7 @@ Record each result in [manual-test-results.md](manual-test-results.md). All case
 
 | ID | Role | Preconditions | Exact steps | Expected result | Actual result | Pass/fail | Notes |
 |---|---|---|---|---|---|---|---|
-| C-01 | Customer | Services ready | Log in with `manual-customer@example.test`; log out and back in. To exercise a new registration, configure a private SMTP/Twilio sandbox first, register a different `example.test` synthetic identity and verify its one-time code | Seeded account authenticates; invalid credentials are rejected. A new account is created only after the configured sandbox delivers verification | ____ | ____ | ____ |
+| C-01 | Customer | Services ready | Log in with `manual-customer@example.test`; log out and back in. To exercise a new registration without external providers, register a different synthetic `example.test` identity, then read the code from the local OTP mailbox path printed by `start-manual-testing.ps1` (or `backend/scripts/peek_local_otp.py`) and complete verification. Private SMTP/Twilio sandbox credentials remain the production-like alternative | Seeded account authenticates; invalid credentials are rejected. A new account is created only after local-mailbox or sandbox delivery succeeds | ____ | ____ | ____ |
 | C-02 | Customer | Logged in | Browse restaurants, open Manual Test Kitchen, view menu; browse grocery and open Manual Test Grocer | Both business types and seeded available products load with correct prices | ____ | ____ | ____ |
 | C-03 | Customer | Logged in; available products | Add multiple menu/grocery products, change quantities, remove one and revisit cart | Cart reflects item, quantity and totals after navigation/refresh | ____ | ____ | ____ |
 | C-04 | Customer | Cart has available items | Checkout and complete deterministic test payment | One persisted order is created; payment and order state agree | ____ | ____ | ____ |

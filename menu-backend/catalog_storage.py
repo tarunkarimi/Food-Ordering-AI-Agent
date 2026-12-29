@@ -23,7 +23,7 @@ class PostgresCatalogRepository:
             "r.latitude, r.longitude, r.source_url, r.coordinate_source_url, r.listing_type, "
             "r.average_rating, r.delivery_estimate_minutes, r.minimum_order_value, "
             "r.delivery_available, r.is_active, r.operational_status, r.verification_status, "
-            "r.accepting_orders, r.temporary_closure_reason, "
+            "r.accepting_orders, r.temporary_closure_reason, r.owner_user_id, "
             "COALESCE(rc.catalog_json, '{\"items\":[]} '::jsonb) AS catalog_json "
             "FROM menu_backend.restaurants r "
             "LEFT JOIN menu_backend.cities c ON c.id = r.city_id "
@@ -48,7 +48,7 @@ class PostgresCatalogRepository:
             "r.latitude, r.longitude, r.source_url, r.coordinate_source_url, r.listing_type, "
             "r.average_rating, r.delivery_estimate_minutes, r.minimum_order_value, "
             "r.delivery_available, r.is_active, r.operational_status, r.verification_status, "
-            "r.accepting_orders, r.temporary_closure_reason, "
+            "r.accepting_orders, r.temporary_closure_reason, r.owner_user_id, "
             "COALESCE(rc.catalog_json, '{\"items\":[]} '::jsonb) AS catalog_json "
             "FROM menu_backend.restaurants r "
             "LEFT JOIN menu_backend.cities c ON c.id = r.city_id "
@@ -91,6 +91,7 @@ class PostgresCatalogRepository:
             "verification_status": row.get("verification_status", "approved"),
             "accepting_orders": row.get("accepting_orders", True),
             "temporary_closure_reason": row.get("temporary_closure_reason"),
+            "owner_user_id": row.get("owner_user_id"),
         }
 
 

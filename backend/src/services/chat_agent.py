@@ -136,9 +136,14 @@ class ChatAgentService:
         self,
         config: dict[str, Any],
         values: dict[str, Any],
+        *,
+        as_node: str | None = None,
     ) -> Any:
         """Update graph state through the agent boundary."""
-        result = self.agent.update_state(config, values)
+        if as_node:
+            result = self.agent.update_state(config, values, as_node=as_node)
+        else:
+            result = self.agent.update_state(config, values)
         if "delivery_address_updated_at" in values:
             self._update_delivery_address_expiry(config, values.get("delivery_address_updated_at"))
         return result

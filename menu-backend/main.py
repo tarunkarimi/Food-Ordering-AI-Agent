@@ -30,7 +30,13 @@ from order_storage import (
 )
 from delivery_address import DeliveryAddress
 from catalog_storage import PostgresCatalogRepository, get_catalog_repository
+from catalog_visibility import (
+    customer_discovery_allowed,
+    demo_access_denied_detail,
+    filter_customer_discovery_rows,
+)
 from financial_storage import PaymentAttempt, PaymentRefund
+from payment_provider import PaymentProviderError
 from payment_service import (
     add_delivery_earning,
     create_payment_attempt,
@@ -710,6 +716,50 @@ def require_menu_service_key(
         )
 
 
+def menu_service_key_is_valid(x_menu_service_key: str | None) -> bool:
+    """Return True when the caller presented the configured menu service key."""
+    if len(MENU_SERVICE_API_KEY) < 32:
+        return False
+    if not isinstance(x_menu_service_key, str):
+        return False
+    return hmac.compare_digest(x_menu_service_key, MENU_SERVICE_API_KEY)
+
+
+def resolve_include_internal(
+    *,
+    include_demo: bool = False,
+    include_internal: bool = False,
+    x_menu_service_key: str | None,
+) -> bool:
+    """Allow internal demo/fixture catalog rows only for authenticated callers."""
+    requested = bool(include_internal or include_demo)
+    return requested and menu_service_key_is_valid(x_menu_service_key)
+
+
+# Backwards-compatible name used by older call sites.
+resolve_include_demo = resolve_include_internal
+
+
+def assert_customer_catalog_access(
+    menu: dict[str, Any] | None,
+    *,
+    subdomain: str,
+    include_internal: bool,
+) -> dict[str, Any]:
+    """Deny customer access to non-marketplace listings unless internal access is authorized."""
+    if menu is None or not menu.get("is_active", True):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Restaurant '{subdomain}' not found",
+        )
+    if not customer_discovery_allowed(menu, include_internal=include_internal):
+        raise HTTPException(
+            status_code=404,
+            detail=demo_access_denied_detail(subdomain),
+        )
+    return menu
+
+
 def _menu_item_is_available(item: dict[str, Any]) -> bool:
     """Fail closed on explicit or malformed availability metadata."""
     for field in ("available", "is_available", "is_active"):
@@ -737,12 +787,20 @@ def _menu_item_is_available(item: dict[str, Any]) -> bool:
 @app.get("/")
 def get_menu(
     subdomain: str = Query(...),
+    include_demo: bool = Query(default=False),
+    include_internal: bool = Query(default=False),
+    x_menu_service_key: str | None = Header(default=None),
     catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
 ):
     """
     Return the menu for a restaurant identified by its subdomain.
     """
 
+    allow_internal = resolve_include_internal(
+        include_demo=include_demo,
+        include_internal=include_internal,
+        x_menu_service_key=x_menu_service_key,
+    )
     menu = catalog_repository.get_restaurant(subdomain)
 
     if menu is None:
@@ -751,32 +809,65 @@ def get_menu(
             subdomain,
         )
 
-        raise HTTPException(
-            status_code=404,
-            detail=f"Restaurant '{subdomain}' not found",
-        )
+    menu = assert_customer_catalog_access(
+        menu,
+        subdomain=subdomain,
+        include_internal=allow_internal,
+    )
 
+    items = menu["items"]
     logger.info(
         "Menu requested | subdomain=%s | item_count=%s",
         subdomain,
-        len(menu["items"]),
+        len(items),
+    )
+    categories = list(
+        dict.fromkeys(
+            str(item.get("category")).strip()
+            for item in items
+            if str(item.get("category") or "").strip()
+        )
     )
 
     return {
         "restaurant_name": menu["restaurant_name"],
+        "name": menu["restaurant_name"],
         "subdomain": subdomain,
         "business_type": menu.get("business_type", "restaurant"),
-        "items": menu["items"],
+        "listing_type": menu.get("listing_type"),
+        "item_count": len(items),
+        "available_item_count": sum(
+            1 for item in items if _menu_item_is_available(item)
+        ),
+        "categories": categories,
+        "description": menu.get("description"),
+        "cuisine_types": menu.get("cuisine_types", []),
+        "address": menu.get("address"),
+        "locality": menu.get("locality"),
+        "city": menu.get("city"),
+        "delivery_available": menu.get("delivery_available"),
+        "items": items,
     }
 
 
 @app.get("/cities")
 def get_cities(
+    include_demo: bool = Query(default=False),
+    include_internal: bool = Query(default=False),
+    x_menu_service_key: str | None = Header(default=None),
     catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
 ):
     """List cities represented in the restaurant catalog."""
+    allow_internal = resolve_include_internal(
+        include_demo=include_demo,
+        include_internal=include_internal,
+        x_menu_service_key=x_menu_service_key,
+    )
     cities = {}
-    for restaurant in catalog_repository.list_restaurants():
+    for restaurant in filter_customer_discovery_rows(
+        catalog_repository.list_restaurants(),
+        include_internal=allow_internal,
+    ):
         if restaurant.get("city"):
             cities[restaurant["city"].casefold()] = {
                 "name": restaurant["city"],
@@ -795,17 +886,35 @@ def get_restaurants(
     delivery: Literal["all", "available", "unavailable"] = Query(default="all"),
     diet: Literal["all", "vegetarian", "non-vegetarian"] = Query(default="all"),
     menu_price: Literal["all", "under-200", "200-400", "over-400"] = Query(default="all"),
+    business_type: Literal["all", "restaurant", "grocery", "supermarket", "convenience"] = Query(default="all"),
     min_rating: float | None = Query(default=None, ge=0, le=5),
     sort: Literal["name", "rating", "delivery-time", "minimum-order"] = Query(default="name"),
     offset: int = Query(default=0, ge=0, le=10000),
     limit: int = Query(default=50, ge=1, le=100),
+    include_demo: bool = Query(default=False),
+    include_internal: bool = Query(default=False),
+    x_menu_service_key: str | None = Header(default=None),
     catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
 ):
     """List and filter restaurants without mixing tenant-specific menu rows."""
+    allow_internal = resolve_include_internal(
+        include_demo=include_demo,
+        include_internal=include_internal,
+        x_menu_service_key=x_menu_service_key,
+    )
     all_rows = [
-        row for row in catalog_repository.list_restaurants()
+        row
+        for row in filter_customer_discovery_rows(
+            catalog_repository.list_restaurants(),
+            include_internal=allow_internal,
+        )
         if row.get("is_active", True)
     ]
+    if business_type != "all":
+        all_rows = [
+            row for row in all_rows
+            if str(row.get("business_type") or "restaurant").casefold() == business_type
+        ]
     def build_facets(values: list[str]) -> list[dict[str, Any]]:
         counts: dict[str, int] = {}
         names: dict[str, str] = {}
@@ -819,19 +928,35 @@ def get_restaurants(
             for key in sorted(names, key=lambda value: names[value].casefold())
         ]
 
+    def is_customer_cuisine(value: Any) -> bool:
+        label = str(value or "").strip()
+        return bool(label) and label.casefold() not in {
+            "grocery",
+            "restaurant",
+            "synthetic",
+            "supermarket",
+            "convenience",
+        }
+
     cities = build_facets([row["city"] for row in all_rows if row.get("city")])
     cuisines = build_facets([
         cuisine_name
         for row in all_rows
         for cuisine_name in row.get("cuisine_types", [])
-        if cuisine_name
+        if is_customer_cuisine(cuisine_name)
     ])
-    localities = build_facets([row["locality"] for row in all_rows if row.get("locality")])
-    rows = all_rows
     needle = (q or "").strip().casefold()
     city_filter = (city or "").strip().casefold()
     cuisine_filter = (cuisine or "").strip().casefold()
     locality_filter = (locality or "").strip().casefold()
+    locality_source = [
+        row for row in all_rows
+        if not city_filter or (row.get("city") or "").casefold() == city_filter
+    ]
+    localities = build_facets([
+        row["locality"] for row in locality_source if row.get("locality")
+    ])
+    rows = all_rows
     if city_filter:
         rows = [row for row in rows if (row.get("city") or "").casefold() == city_filter]
     if cuisine_filter:
@@ -877,17 +1002,31 @@ def get_restaurants(
             and row["average_rating"] >= min_rating
         ]
     if needle:
-        rows = [row for row in rows if needle in row["restaurant_name"].casefold()
-                or needle in (row.get("locality") or "").casefold()
-                or needle in (row.get("city") or "").casefold()
-                or needle in (row.get("state") or "").casefold()
-                or needle in (row.get("country") or "").casefold()
-                or any(needle in value.casefold() for value in row.get("cuisine_types", []))
-                or any(
-                    needle in str(item.get(field, "")).casefold()
-                    for item in row["items"]
-                    for field in ("title", "category", "description", "ingredients")
-                )]
+        tokens = [part for part in needle.split() if part]
+        def row_matches(row: dict) -> bool:
+            haystack = " ".join(
+                [
+                    str(row.get("restaurant_name") or ""),
+                    str(row.get("subdomain") or ""),
+                    str(row.get("description") or ""),
+                    str(row.get("locality") or ""),
+                    str(row.get("city") or ""),
+                    str(row.get("state") or ""),
+                    str(row.get("country") or ""),
+                    " ".join(str(value) for value in row.get("cuisine_types", [])),
+                    " ".join(
+                        str(item.get(field, ""))
+                        for item in row.get("items", [])
+                        for field in ("title", "category", "description", "ingredients")
+                    ),
+                ]
+            ).casefold()
+            # Prefer full-phrase match, then require every token (so "manual test" still hits).
+            if needle in haystack:
+                return True
+            return bool(tokens) and all(token in haystack for token in tokens)
+
+        rows = [row for row in rows if row_matches(row)]
     if sort == "rating":
         rows.sort(key=lambda row: (
             row.get("average_rating") is None,
@@ -926,10 +1065,22 @@ def get_restaurants(
         restaurants.append({
             "subdomain": menu["subdomain"],
             "name": menu["restaurant_name"],
+            "business_type": menu.get("business_type") or "restaurant",
             "item_count": len(menu["items"]),
             "available_item_count": len(available_items),
             "description": menu.get("description"),
-            "cuisine_types": menu.get("cuisine_types", []),
+            "cuisine_types": [
+                cuisine_name
+                for cuisine_name in (menu.get("cuisine_types") or [])
+                if str(cuisine_name).strip()
+                and str(cuisine_name).casefold() not in {
+                    "grocery",
+                    "restaurant",
+                    "synthetic",
+                    "supermarket",
+                    "convenience",
+                }
+            ],
             "address": menu.get("address"),
             "locality": menu.get("locality"),
             "city": menu.get("city"),
@@ -971,15 +1122,22 @@ def get_restaurant(
     subdomain: str,
     category: str | None = Query(default=None, max_length=160),
     q: str | None = Query(default=None, max_length=160),
+    include_demo: bool = Query(default=False),
+    include_internal: bool = Query(default=False),
+    x_menu_service_key: str | None = Header(default=None),
     catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
 ):
     """Return a PostgreSQL restaurant record and its real menu catalog."""
-    menu = catalog_repository.get_restaurant(subdomain)
-    if menu is None or not menu.get("is_active", True):
-        raise HTTPException(
-            status_code=404,
-            detail=f"Restaurant '{subdomain}' not found",
-        )
+    allow_internal = resolve_include_internal(
+        include_demo=include_demo,
+        include_internal=include_internal,
+        x_menu_service_key=x_menu_service_key,
+    )
+    menu = assert_customer_catalog_access(
+        catalog_repository.get_restaurant(subdomain),
+        subdomain=subdomain,
+        include_internal=allow_internal,
+    )
 
     items = menu["items"]
     if category:
@@ -1033,10 +1191,21 @@ def search_products(
     category: str | None = Query(default=None, max_length=160),
     brand: str | None = Query(default=None, max_length=160),
     available_only: bool = Query(default=True),
+    include_demo: bool = Query(default=False),
+    include_internal: bool = Query(default=False),
+    x_menu_service_key: str | None = Header(default=None),
     catalog_repository: PostgresCatalogRepository = Depends(get_catalog_repository),
 ):
     """Search store-specific products without creating a second catalog."""
-    rows = catalog_repository.list_restaurants()
+    allow_internal = resolve_include_internal(
+        include_demo=include_demo,
+        include_internal=include_internal,
+        x_menu_service_key=x_menu_service_key,
+    )
+    rows = filter_customer_discovery_rows(
+        catalog_repository.list_restaurants(),
+        include_internal=allow_internal,
+    )
     needle = (q or "").strip().casefold()
     category_filter = (category or "").strip().casefold()
     brand_filter = (brand or "").strip().casefold()

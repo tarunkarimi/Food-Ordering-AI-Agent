@@ -9,9 +9,32 @@ from email.message import EmailMessage
 
 from src.configs.config import config
 from src.observability.logging import log_event
+from src.services.local_otp_mailbox import store_local_otp
 
 
 logger = logging.getLogger(__name__)
+
+
+def _email_provider_configured() -> bool:
+    return all((config.SMTP_HOST, config.SMTP_USERNAME, config.SMTP_PASSWORD))
+
+
+def _sms_provider_configured() -> bool:
+    return all(
+        (
+            config.TWILIO_ACCOUNT_SID,
+            config.TWILIO_AUTH_TOKEN,
+            config.TWILIO_FROM_NUMBER,
+        )
+    )
+
+
+def _local_otp_delivery_allowed() -> bool:
+    """Local mailbox delivery is opt-in and never available in production."""
+    return (
+        config.OTP_LOCAL_DELIVERY
+        and config.APP_ENV in {"development", "test"}
+    )
 
 
 def _smtp_response_code(exc: Exception) -> int | None:
@@ -50,17 +73,17 @@ def _log_smtp_stage(stage: str, outcome: str, exc: Exception | None = None) -> N
 def validate_delivery_configuration(channel: str) -> None:
     """Fail before persisting signup state when its delivery channel is absent."""
     if channel == "email":
-        if not all((config.SMTP_HOST, config.SMTP_USERNAME, config.SMTP_PASSWORD)):
-            raise RuntimeError(
-                "SMTP is not configured. Set SMTP_HOST, SMTP_USERNAME and SMTP_PASSWORD."
-            )
-        return
+        if _email_provider_configured() or _local_otp_delivery_allowed():
+            return
+        raise RuntimeError(
+            "SMTP is not configured. Set SMTP_HOST, SMTP_USERNAME and SMTP_PASSWORD."
+        )
     if channel == "phone":
-        if not all((config.TWILIO_ACCOUNT_SID, config.TWILIO_AUTH_TOKEN, config.TWILIO_FROM_NUMBER)):
-            raise RuntimeError(
-                "Twilio is not configured. Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER."
-            )
-        return
+        if _sms_provider_configured() or _local_otp_delivery_allowed():
+            return
+        raise RuntimeError(
+            "Twilio is not configured. Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER."
+        )
     raise ValueError("Unsupported OTP channel.")
 
 def _send_email(destination: str, code: str, purpose: str) -> None:
@@ -195,7 +218,12 @@ def _send_sms(destination: str, code: str, purpose: str) -> None:
 
 
 def deliver_verification_code(*, channel: str, destination: str, code: str, purpose: str) -> None:
-    """Deliver an OTP; local logging requires explicit opt-in."""
+    """Deliver an OTP through configured providers or the local mailbox.
+
+    Production always requires SMTP/Twilio. Local mailbox delivery requires an
+    explicit OTP_LOCAL_DELIVERY opt-in under development/test and never logs the
+    code. LOCAL_OTP_LOGGING remains a no-op for code values.
+    """
     if channel not in {"email", "phone"}:
         raise ValueError("Unsupported OTP channel.")
     if not isinstance(destination, str) or not destination.strip():
@@ -203,12 +231,36 @@ def deliver_verification_code(*, channel: str, destination: str, code: str, purp
     if not isinstance(code, str) or len(code) != 6 or not code.isdigit():
         raise ValueError("Verification code must contain six digits.")
 
-    if channel == "email":
-        _send_email(destination, code, purpose)
+    # Explicit local delivery wins over developer .env SMTP/Twilio so manual
+    # testing never sends real messages without a separate authorized config.
+    if _local_otp_delivery_allowed():
+        store_local_otp(
+            channel=channel,
+            destination=destination,
+            purpose=purpose,
+            code=code,
+        )
+        log_event(
+            logger,
+            "otp_local_mailbox_stored",
+            level=logging.INFO,
+            channel=channel,
+            purpose=purpose,
+        )
         return
 
+    if channel == "email":
+        if _email_provider_configured():
+            _send_email(destination, code, purpose)
+            return
+        validate_delivery_configuration("email")
+        raise RuntimeError("Email OTP delivery is not configured.")
+
     if channel == "phone":
-        _send_sms(destination, code, purpose)
-        return
+        if _sms_provider_configured():
+            _send_sms(destination, code, purpose)
+            return
+        validate_delivery_configuration("phone")
+        raise RuntimeError("SMS OTP delivery is not configured.")
 
     raise ValueError(f"Unsupported OTP channel: {channel}")

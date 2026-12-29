@@ -99,10 +99,20 @@ def main() -> None:
                           VALUES (:scope,:id,true,:stock,2) ON CONFLICT (restaurant_subdomain,item_id)
                           DO UPDATE SET track_inventory=true,stock_quantity=EXCLUDED.stock_quantity"""),
                           {"scope": scope, "id": item_id, "stock": 0 if not available else 18})
+                image_by_id = {
+                    "manual-biryani": "/images/food/chicken-biryani.jpg",
+                    "manual-paneer": "/images/food/paneer-butter-masala.jpg",
+                    "manual-dosa": "/images/food/masala-dosa.jpg",
+                    "manual-milk": "/images/food/indian-meal.jpg",
+                    "manual-rice": "/images/food/veg-fried-rice.jpg",
+                    "manual-apples": "/images/food/indian-meal.jpg",
+                    "manual-oil": "/images/food/indian-meal.jpg",
+                }
                 catalog_items = [{"id": item_id, "title": title, "category": "Manual picks",
                     "description": "Synthetic local test product", "base_price": float(price),
-                    "is_vegetarian": True, "available": available, "labels": ["SYNTHETIC"],
-                    "tags": ["SYNTHETIC"], "variations": [{"id": "regular", "name": "Standard", "price": price}]}
+                    "is_vegetarian": True, "available": available, "labels": ["SYNTHETIC", "VEG"],
+                    "tags": ["SYNTHETIC"], "image_url": image_by_id.get(item_id, "/images/food/indian-meal.jpg"),
+                    "variations": [{"id": "regular", "name": "Standard", "price": price}]}
                     for item_id, title, price, available, _unit, _quantity in products]
                 db.execute(text("""INSERT INTO menu_backend.restaurant_catalogs
                   (subdomain,restaurant_name,catalog_json,updated_at)

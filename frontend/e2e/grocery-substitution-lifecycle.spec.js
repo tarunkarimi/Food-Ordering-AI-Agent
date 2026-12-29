@@ -2,6 +2,10 @@ import { spawnSync } from "node:child_process";
 import process from "node:process";
 import { resolve } from "node:path";
 import { expect, request, test } from "@playwright/test";
+import {
+  enableInternalCatalogForPage,
+  getInternalCatalog,
+} from "./helpers/internalCatalog.js";
 
 const backendDirectory = resolve(process.cwd(), "..", "backend");
 const python = resolve(backendDirectory, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
@@ -61,7 +65,8 @@ async function ensureStock(api, storeToken, catalog) {
 }
 
 async function createProposedOrder(page, api, customer, store) {
-  const catalogResponse = await page.request.get(`http://127.0.0.1:8002/restaurants/${grocery}`);
+  await enableInternalCatalogForPage(page);
+  const catalogResponse = await getInternalCatalog(page.request, `/restaurants/${grocery}`);
   expect(catalogResponse.status()).toBe(200);
   const catalog = await catalogResponse.json();
   await ensureStock(api, store.access_token, catalog);

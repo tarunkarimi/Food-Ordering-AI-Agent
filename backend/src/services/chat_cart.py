@@ -15,14 +15,18 @@ from src.services.ordering_intelligence import is_menu_item_available
 def build_session_config(
     session_id: str,
     user_id: Optional[int] = None,
+    subdomain: Optional[str] = None,
 ) -> dict:
-    """Build a user-isolated LangGraph thread configuration."""
+    """Build a user- and restaurant-isolated LangGraph thread configuration."""
     clean_session_id = session_id.strip()
+    restaurant_part = ""
+    if isinstance(subdomain, str) and subdomain.strip():
+        restaurant_part = f":restaurant:{subdomain.strip()}"
 
     if user_id is None:
-        thread_id = clean_session_id
+        thread_id = f"{clean_session_id}{restaurant_part}"
     else:
-        thread_id = f"user:{user_id}:session:{clean_session_id}"
+        thread_id = f"user:{user_id}:session:{clean_session_id}{restaurant_part}"
 
     return {
         "configurable": {

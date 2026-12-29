@@ -35,8 +35,9 @@ class Config(BaseSettings):
     DB_POOL_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
     DB_POOL_RECYCLE_SECONDS: int = Field(default=1800, gt=0)
 
-    # Local manual-testing controls.
+    # Local manual-testing controls. Both default false; production rejects true.
     LOCAL_OTP_LOGGING: bool = False
+    OTP_LOCAL_DELIVERY: bool = False
 
     # Email verification delivery. SMTP_SSL (implicit TLS) is used by the
     # verification service; credentials remain optional until email is used.
@@ -62,6 +63,11 @@ class Config(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_configuration(self):
+        if self.APP_ENV == "production":
+            if self.OTP_LOCAL_DELIVERY:
+                raise ValueError("OTP_LOCAL_DELIVERY cannot be enabled in production")
+            if self.LOCAL_OTP_LOGGING:
+                raise ValueError("LOCAL_OTP_LOGGING cannot be enabled in production")
         if self.APP_ENV != "production":
             return self
         from urllib.parse import parse_qs, urlparse

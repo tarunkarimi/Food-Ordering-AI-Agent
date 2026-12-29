@@ -520,6 +520,8 @@ def restaurant_business_report(
     try:
         catalog_response = requests.get(
             f"{config.MENU_BACKEND_URL.rstrip('/')}/restaurants/{quote(subdomain, safe='')}",
+            params={"include_demo": "true", "include_internal": "true"},
+            headers=menu_service_headers(),
             timeout=config.DOWNSTREAM_REQUEST_TIMEOUT_SECONDS,
         )
         catalog_response.raise_for_status()

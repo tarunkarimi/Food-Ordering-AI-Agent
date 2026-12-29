@@ -47,6 +47,7 @@ def test_authenticated_order_cancellation_succeeds():
             patch("src.api.routes.cart.begin_operation", return_value=_pending_operation()),
             patch("src.api.routes.cart.mark_upstream_confirmed"),
             patch("src.api.routes.cart.mark_operation_complete"),
+            patch("src.api.routes.cart.queue_order_notification"),
             patch("src.api.routes.cart.requests.delete") as mock_delete,
         ):
             response = Mock()

@@ -8,6 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.agents.tools.cart import (
@@ -588,6 +589,18 @@ def checkout_authenticated_cart(
         raise HTTPException(status_code=400, detail="A valid checkout idempotency key is required.")
 
     delivery_address = request.delivery_address.model_dump(mode="json")
+    from src.services.delivery_addresses import evaluate_postal_serviceability
+
+    serviceability = evaluate_postal_serviceability(
+        db,
+        postal_code=str(delivery_address.get("postal_code") or ""),
+    )
+    if serviceability.get("zones_configured") and serviceability.get("serviceable") is False:
+        raise HTTPException(
+            status_code=422,
+            detail=serviceability.get("message")
+            or "This PIN is outside the currently configured delivery zones.",
+        )
     try:
         coupon_code = (
             normalize_coupon_code(request.coupon_code)
@@ -1224,17 +1237,15 @@ def cancel_authenticated_order(
         ) from exc
 
     try:
-        if getattr(owned_order, "status", None) == "payment_pending":
-            checkout_operation = db.scalar(
-                select(OrderOperation).where(
-                    OrderOperation.user_id == auth.user.id,
-                    OrderOperation.order_id == requested_order_id,
-                    OrderOperation.operation_type == "checkout",
-                )
-            )
-            if checkout_operation is not None:
-                release_promotion_reservation(db, user_id=auth.user.id, idempotency_key=checkout_operation.idempotency_key)
-                release_loyalty_redemption(db, user_id=auth.user.id, idempotency_key=checkout_operation.idempotency_key)
+        # owned_order is an ORM row in production; unit tests may pass a plain
+        # namespace. Only refresh mapped instances so reconciliation still runs.
+        try:
+            from sqlalchemy.orm.exc import UnmappedInstanceError
+
+            db.refresh(owned_order)
+        except UnmappedInstanceError:
+            pass
+        prior_status = getattr(owned_order, "status", None)
         reconciled_order = update_order_history_status(
             db,
             user_id=auth.user.id,
@@ -1242,31 +1253,90 @@ def cancel_authenticated_order(
             status="cancelled",
             commit=False,
         )
-        reverse_order_points(
-            db,
-            user_id=auth.user.id,
-            order_id=order["order_id"],
-            lifecycle_status="cancelled",
-        )
         if reconciled_order is None:
             raise ValueError("The order disappeared during cancellation reconciliation.")
+
+        # Promotion/loyalty compensation must not roll back a confirmed cancellation.
+        if prior_status == "payment_pending":
+            checkout_operation = db.scalar(
+                select(OrderOperation).where(
+                    OrderOperation.user_id == auth.user.id,
+                    OrderOperation.order_id == requested_order_id,
+                    OrderOperation.operation_type == "checkout",
+                )
+            )
+            if checkout_operation is not None and checkout_operation.idempotency_key:
+                try:
+                    release_promotion_reservation(
+                        db,
+                        user_id=auth.user.id,
+                        idempotency_key=checkout_operation.idempotency_key,
+                    )
+                    release_loyalty_redemption(
+                        db,
+                        user_id=auth.user.id,
+                        idempotency_key=checkout_operation.idempotency_key,
+                    )
+                except Exception as release_exc:
+                    log_event(
+                        logger,
+                        "cancellation.reservation_release_skipped",
+                        level=logging.WARNING,
+                        operation_id=operation.id,
+                        error_type=type(release_exc).__name__,
+                    )
+        try:
+            reverse_order_points(
+                db,
+                user_id=auth.user.id,
+                order_id=order["order_id"],
+                lifecycle_status="cancelled",
+            )
+        except Exception as loyalty_exc:
+            log_event(
+                logger,
+                "cancellation.loyalty_reversal_skipped",
+                level=logging.WARNING,
+                operation_id=operation.id,
+                error_type=type(loyalty_exc).__name__,
+            )
+
         cancellation_result = {
             "success": True,
             "order_id": order["order_id"],
             "status": "cancelled",
         }
+        queue_order_notification(
+            db,
+            user_id=auth.user.id,
+            order_id=requested_order_id,
+            event_type="cancelled",
+            event_key=f"order-cancelled:{requested_order_id}",
+        )
         if refund_result is not None:
             cancellation_result["refund"] = refund_result
+            refund_id = refund_result.get("refund_id") or refund_result.get("id")
             queue_order_notification(
-                db, user_id=auth.user.id, order_id=requested_order_id,
-                event_type="refund_initiated", event_key=f"refund-initiated:{refund_result.get('refund_id')}",
+                db,
+                user_id=auth.user.id,
+                order_id=requested_order_id,
+                event_type="refund_initiated",
+                event_key=f"refund:{refund_id}:pending",
             )
-        mark_operation_complete(db, operation, response=cancellation_result)
+        mark_operation_complete(db, operation, response=cancellation_result, commit=False)
+        db.commit()
         log_event(logger, "cancellation.reconciliation_succeeded", operation_id=operation.id)
         return cancellation_result
     except Exception as exc:
         db.rollback()
-        log_event(logger, "cancellation.reconciliation_failure", level=logging.ERROR, operation_id=operation.id)
+        log_event(
+            logger,
+            "cancellation.reconciliation_failure",
+            level=logging.ERROR,
+            operation_id=operation.id,
+            error_type=type(exc).__name__,
+            error_message=str(exc)[:200],
+        )
         raise HTTPException(
             status_code=503,
             detail="The ordering service confirmed cancellation; order history is being reconciled. Retry the cancellation request.",

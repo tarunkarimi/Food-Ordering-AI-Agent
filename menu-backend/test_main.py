@@ -219,11 +219,19 @@ class MemoryCatalogRepository:
         menu = menu_main.MENUS.get(subdomain)
         if menu is None:
             return None
+        metadata = dict(menu.get("metadata") or {})
+        # Mirror PostgreSQL server defaults so unit fixtures exercise the same
+        # eligibility path as real catalog rows unless a test overrides them.
+        metadata.setdefault("is_active", True)
+        metadata.setdefault("operational_status", "active")
+        metadata.setdefault("verification_status", "approved")
+        metadata.setdefault("accepting_orders", True)
         return {
             "subdomain": subdomain,
             "restaurant_name": menu["restaurant_name"],
+            "business_type": menu.get("business_type") or metadata.get("business_type") or "restaurant",
             "items": menu["items"],
-            **menu.get("metadata", {}),
+            **metadata,
         }
 
 
@@ -414,7 +422,136 @@ def test_valid_menu_request():
     )
 
     assert response.status_code == 200
-    assert response.json()["restaurant_name"] == "Test Restaurant"
+    body = response.json()
+    assert body["restaurant_name"] == "Test Restaurant"
+    assert body["subdomain"] == "test"
+    assert body["business_type"] == "restaurant"
+    assert "listing_type" in body
+    assert body["item_count"] == len(body["items"])
+    assert isinstance(body["categories"], list)
+    assert body["available_item_count"] == sum(
+        1 for item in body["items"] if item.get("available") is not False
+    )
+
+
+def test_get_menu_exposes_demo_listing_type_for_empty_catalogs(monkeypatch):
+    monkeypatch.setitem(
+        menu_main.MENUS,
+        "hotel-shadab-charminar",
+        {
+            "restaurant_name": "Hotel Shadab",
+            "business_type": "restaurant",
+            "items": [],
+            "metadata": {
+                "listing_type": "demo",
+                "description": "Discovery listing",
+                "cuisine_types": ["Hyderabadi"],
+                "address": "Charminar",
+                "locality": "Charminar",
+                "city": "Hyderabad",
+                "delivery_available": False,
+            },
+        },
+    )
+
+    hidden = client.get("/", params={"subdomain": "hotel-shadab-charminar"})
+    assert hidden.status_code == 404
+
+    response = client.get(
+        "/",
+        params={"subdomain": "hotel-shadab-charminar", "include_demo": True},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["listing_type"] == "demo"
+    assert body["item_count"] == 0
+    assert body["items"] == []
+    assert body["categories"] == []
+    assert body["restaurant_name"] == "Hotel Shadab"
+    assert body["subdomain"] == "hotel-shadab-charminar"
+    assert body["business_type"] == "restaurant"
+
+
+def test_customer_discovery_hides_acceptance_and_manual_fixtures(monkeypatch):
+    monkeypatch.delitem(menu_main.MENUS, "test", raising=False)
+    monkeypatch.setitem(
+        menu_main.MENUS,
+        "manual-restaurant",
+        {
+            "restaurant_name": "Manual Test Kitchen",
+            "business_type": "restaurant",
+            "items": [{"id": "m1", "title": "Thali", "base_price": 120, "available": True}],
+            "metadata": {
+                "listing_type": "local_fixture",
+                "cuisine_types": ["synthetic", "Indian"],
+                "description": "Synthetic local manual-testing business.",
+                "verification_status": "approved",
+                "operational_status": "active",
+            },
+        },
+    )
+    monkeypatch.setitem(
+        menu_main.MENUS,
+        "grocery-027eb3c8dc",
+        {
+            "restaurant_name": "Acceptance Grocery",
+            "business_type": "grocery",
+            "items": [{"id": "g1", "title": "Organic Pears", "base_price": 40, "available": True}],
+            "metadata": {
+                "listing_type": "local_fixture",
+                "cuisine_types": ["grocery"],
+                "description": "Disposable grocery acceptance store",
+                "verification_status": "approved",
+                "operational_status": "active",
+            },
+        },
+    )
+    monkeypatch.setitem(
+        menu_main.MENUS,
+        "partner-kitchen",
+        {
+            "restaurant_name": "Partner Kitchen",
+            "business_type": "restaurant",
+            "items": [{"id": "p1", "title": "Rice Bowl", "base_price": 90, "available": True}],
+            "metadata": {
+                "listing_type": "local_fixture",
+                "owner_user_id": 99,
+                "cuisine_types": ["Indian"],
+                "description": "Approved partner restaurant.",
+                "verification_status": "approved",
+                "operational_status": "active",
+            },
+        },
+    )
+
+    public = client.get("/restaurants").json()
+    assert [row["subdomain"] for row in public["restaurants"]] == ["partner-kitchen"]
+    assert public["total"] == 1
+    assert client.get("/restaurants/manual-restaurant").status_code == 404
+    assert client.get("/restaurants/grocery-027eb3c8dc").status_code == 404
+    assert client.get("/restaurants/partner-kitchen").status_code == 200
+
+    internal = client.get(
+        "/restaurants",
+        params={"include_internal": True, "business_type": "grocery"},
+    ).json()
+    assert [row["subdomain"] for row in internal["restaurants"]] == ["grocery-027eb3c8dc"]
+    assert client.get(
+        "/restaurants/grocery-027eb3c8dc",
+        params={"include_internal": True},
+    ).status_code == 200
+    assert client.get(
+        "/products",
+        params={"subdomain": "grocery-027eb3c8dc", "q": "Pears"},
+    ).json()["products"] == []
+    assert client.get(
+        "/products",
+        params={
+            "subdomain": "grocery-027eb3c8dc",
+            "q": "Pears",
+            "include_internal": True,
+        },
+    ).json()["products"][0]["id"] == "g1"
 
 
 def test_restaurant_discovery_lists_configured_service_catalogs():
@@ -425,7 +562,8 @@ def test_restaurant_discovery_lists_configured_service_catalogs():
     assert body["total"] == 1
     assert (body["offset"], body["limit"]) == (0, 50)
     assert body["restaurants"] == [{
-        "subdomain": "test", "name": "Test Restaurant", "item_count": 197,
+        "subdomain": "test", "name": "Test Restaurant", "business_type": "restaurant",
+        "item_count": 197,
         "available_item_count": 197, "description": None, "cuisine_types": [],
         "address": None, "locality": None, "city": None, "state": None,
         "country": None, "postal_code": None, "latitude": None, "longitude": None,
@@ -445,6 +583,103 @@ def test_restaurant_discovery_lists_configured_service_catalogs():
         )),
     }]
     assert body["facets"] == {"cities": [], "cuisines": [], "localities": []}
+
+
+def test_restaurant_list_can_filter_by_business_type(monkeypatch):
+    restaurant = {
+        "restaurant_name": "Filter Kitchen",
+        "business_type": "restaurant",
+        "items": [{"id": "r1", "title": "Rice", "base_price": 120, "available": True, "is_vegetarian": True}],
+        "metadata": {"cuisine_types": ["Indian"], "city": "Hyderabad", "listing_type": "local_fixture"},
+    }
+    grocery = {
+        "restaurant_name": "Filter Grocer",
+        "business_type": "grocery",
+        "items": [{"id": "g1", "title": "Milk", "base_price": 40, "available": True, "is_vegetarian": True}],
+        "metadata": {"cuisine_types": ["grocery"], "listing_type": "local_fixture"},
+    }
+    monkeypatch.setitem(menu_main.MENUS, "filter-kitchen", restaurant)
+    monkeypatch.setitem(menu_main.MENUS, "filter-grocer", grocery)
+    monkeypatch.delitem(menu_main.MENUS, "test", raising=False)
+
+    restaurants_only = client.get("/restaurants", params={"business_type": "restaurant"}).json()
+    groceries_only = client.get("/restaurants", params={"business_type": "grocery"}).json()
+    assert [row["subdomain"] for row in restaurants_only["restaurants"]] == ["filter-kitchen"]
+    assert restaurants_only["restaurants"][0]["business_type"] == "restaurant"
+    assert [row["subdomain"] for row in groceries_only["restaurants"]] == ["filter-grocer"]
+    assert groceries_only["restaurants"][0]["business_type"] == "grocery"
+    assert "grocery" not in [facet["name"].casefold() for facet in restaurants_only["facets"]["cuisines"]]
+    assert "synthetic" not in [facet["name"].casefold() for facet in restaurants_only["facets"]["cuisines"]]
+
+
+def test_restaurant_locality_facets_scope_to_selected_city(monkeypatch):
+    hyd = {
+        "restaurant_name": "Hyd Local Cafe",
+        "business_type": "restaurant",
+        "items": [{"id": "h1", "title": "Tea", "base_price": 40, "available": True, "is_vegetarian": True}],
+        "metadata": {
+            "cuisine_types": ["Cafe"],
+            "city": "Hyderabad",
+            "locality": "Banjara Hills",
+            "listing_type": "local_fixture",
+        },
+    }
+    blr = {
+        "restaurant_name": "Blr Local Cafe",
+        "business_type": "restaurant",
+        "items": [{"id": "b1", "title": "Coffee", "base_price": 50, "available": True, "is_vegetarian": True}],
+        "metadata": {
+            "cuisine_types": ["Cafe"],
+            "city": "Bengaluru",
+            "locality": "Indiranagar",
+            "listing_type": "local_fixture",
+        },
+    }
+    monkeypatch.setitem(menu_main.MENUS, "hyd-local-cafe", hyd)
+    monkeypatch.setitem(menu_main.MENUS, "blr-local-cafe", blr)
+    monkeypatch.delitem(menu_main.MENUS, "test", raising=False)
+
+    all_localities = {
+        facet["name"]
+        for facet in client.get("/restaurants", params={"business_type": "restaurant"}).json()["facets"]["localities"]
+    }
+    hyd_localities = {
+        facet["name"]
+        for facet in client.get(
+            "/restaurants",
+            params={"business_type": "restaurant", "city": "Hyderabad"},
+        ).json()["facets"]["localities"]
+    }
+    assert "Banjara Hills" in all_localities
+    assert "Indiranagar" in all_localities
+    assert "Banjara Hills" in hyd_localities
+    assert "Indiranagar" not in hyd_localities
+
+
+def test_product_search_scopes_to_store_and_query(monkeypatch):
+    grocery = {
+        "restaurant_name": "Produce Market",
+        "business_type": "grocery",
+        "items": [
+            {"id": "apple-1", "title": "Organic Apples", "category": "Produce", "base_price": 120, "available": True},
+            {"id": "milk-1", "title": "Farm Milk", "category": "Dairy", "base_price": 40, "available": True},
+        ],
+        "metadata": {
+            "listing_type": "local_fixture",
+            "owner_user_id": 7,
+            "cuisine_types": ["grocery"],
+            "description": "Neighborhood produce market.",
+            "verification_status": "approved",
+            "operational_status": "active",
+        },
+    }
+    monkeypatch.setitem(menu_main.MENUS, "produce-market", grocery)
+    monkeypatch.delitem(menu_main.MENUS, "test", raising=False)
+
+    produce = client.get("/products", params={"q": "apple", "subdomain": "produce-market"}).json()
+    assert [item["id"] for item in produce["products"]] == ["apple-1"]
+    assert produce["products"][0]["category"] == "Produce"
+    assert produce["products"][0]["store_name"] == "Produce Market"
 
 
 def test_restaurant_details_include_real_menu_categories_and_items():
@@ -496,24 +731,60 @@ def test_restaurant_search_filters_city_cuisine_locality_and_dish(monkeypatch):
     monkeypatch.setitem(menu_main.MENUS, "test", local)
     monkeypatch.setitem(menu_main.MENUS, "demo-cafe", other)
 
-    assert client.get("/restaurants", params={"city":"Hyderabad","cuisine":"Cafe","locality":"Red Hills"}).json()["total"] == 1
-    dish_match = client.get("/restaurants", params={"q":"Cardamom Tea"}).json()
-    assert [row["subdomain"] for row in dish_match["restaurants"]] == ["demo-cafe"]
+    # Customer discovery excludes demos before totals/facets/pagination.
+    assert client.get("/restaurants", params={"city":"Hyderabad","cuisine":"Cafe","locality":"Red Hills"}).json()["total"] == 0
+    assert client.get("/restaurants", params={"q":"Cardamom Tea"}).json()["total"] == 0
     assert client.get("/restaurants", params={"q":"Hyderabadi"}).json()["total"] == 1
-    assert client.get("/restaurants", params={"offset":1,"limit":1}).json()["total"] == 2
+    assert client.get("/restaurants", params={"offset":0,"limit":1}).json()["total"] == 1
     available = client.get("/restaurants", params={"delivery":"available","sort":"rating","limit":1}).json()
     assert [row["subdomain"] for row in available["restaurants"]] == ["test"]
     assert available["facets"] == {
-        "cities": [{"name": "Hyderabad", "count": 2}],
-        "cuisines": [{"name": "Cafe", "count": 1}, {"name": "Hyderabadi", "count": 1}],
-        "localities": [{"name": "Chikkadpally", "count": 1}, {"name": "Red Hills", "count": 1}],
+        "cities": [{"name": "Hyderabad", "count": 1}],
+        "cuisines": [{"name": "Hyderabadi", "count": 1}],
+        "localities": [{"name": "Chikkadpally", "count": 1}],
     }
     sorted_by_eta = client.get("/restaurants", params={"sort":"delivery-time"}).json()
-    assert [row["subdomain"] for row in sorted_by_eta["restaurants"]] == ["test", "demo-cafe"]
-    assert client.get("/restaurants", params={"delivery":"unavailable"}).json()["restaurants"][0]["subdomain"] == "demo-cafe"
-    assert client.get("/restaurants", params={"diet":"vegetarian"}).json()["total"] == 2
-    assert client.get("/restaurants", params={"menu_price":"under-200"}).json()["total"] == 2
+    assert [row["subdomain"] for row in sorted_by_eta["restaurants"]] == ["test"]
+    assert client.get("/restaurants", params={"delivery":"unavailable"}).json()["total"] == 0
+    assert client.get("/restaurants", params={"diet":"vegetarian"}).json()["total"] == 1
+    assert client.get("/restaurants", params={"menu_price":"under-200"}).json()["total"] == 1
     assert client.get("/restaurants", params={"min_rating":4.5}).json()["restaurants"][0]["subdomain"] == "test"
+
+    # Authorized internal callers can still inspect demos with include_demo
+    # or include_internal (service key required).
+    internal = client.get(
+        "/restaurants",
+        params={"include_demo": True, "q": "Cardamom Tea"},
+    ).json()
+    assert [row["subdomain"] for row in internal["restaurants"]] == ["demo-cafe"]
+    assert client.get(
+        "/restaurants/demo-cafe",
+        params={"include_demo": True},
+    ).status_code == 200
+    assert client.get(
+        "/restaurants/demo-cafe",
+        params={"include_internal": True},
+    ).status_code == 200
+    assert client.get("/restaurants/demo-cafe").status_code == 404
+
+    # include_demo / include_internal without a valid service key must not bypass.
+    public_client = TestClient(app)
+    assert public_client.get(
+        "/restaurants",
+        params={"include_demo": True},
+    ).json()["total"] == 1
+    assert public_client.get(
+        "/restaurants",
+        params={"include_internal": True},
+    ).json()["total"] == 1
+    assert public_client.get(
+        "/restaurants/demo-cafe",
+        params={"include_demo": True},
+    ).status_code == 404
+    assert public_client.get(
+        "/restaurants/demo-cafe",
+        params={"include_internal": True},
+    ).status_code == 404
 
 
 def test_cities_endpoint_lists_only_configured_cities(monkeypatch):

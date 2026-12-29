@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from datetime import datetime
 
 from langchain_core.messages import AIMessage
@@ -23,6 +24,7 @@ from src.agents.tools.cart import (
     clear_cart,
     place_order,
     confirm_order,
+    _fetch_menu_items,
 )
 from src.agents.tools.order import cancel_order, get_order_status
 from src.agents.tools.reorder import reorder_previous_order
@@ -58,13 +60,49 @@ from src.observability.logging import Timer, log_event
 logger = logging.getLogger(__name__)
 
 
-_model = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
-    google_api_key=config.GOOGLE_API_KEY,
-    temperature=0,
-    max_retries=1,
-    timeout=config.AI_REQUEST_TIMEOUT_SECONDS,
+def _google_api_key_configured() -> bool:
+    key = (config.GOOGLE_API_KEY or "").strip()
+    if len(key) < 20:
+        return False
+    disabled_markers = (
+        "disabled",
+        "changeme",
+        "replace-with",
+        "your-key",
+        "placeholder",
+        "local-manual-testing",
+    )
+    lowered = key.casefold()
+    return not any(marker in lowered for marker in disabled_markers)
+
+
+# Prefer the current Gemini flash alias; older flash ids return 404 for new keys.
+_GEMINI_MODEL = (
+    os.getenv("FOODAI_GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
 )
+_GEMINI_MODEL_FALLBACKS = tuple(
+    model
+    for model in (
+        _GEMINI_MODEL,
+        "gemini-3.8-flash",
+        "gemini-flash-latest",
+        "gemini-2.0-flash",
+    )
+    if model
+)
+
+
+def _build_gemini_model(model_name: str) -> ChatGoogleGenerativeAI:
+    return ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=config.GOOGLE_API_KEY,
+        temperature=0,
+        max_retries=2,
+        timeout=config.AI_REQUEST_TIMEOUT_SECONDS,
+    )
+
+
+_model = _build_gemini_model(_GEMINI_MODEL)
 
 
 _tools = [
@@ -94,6 +132,358 @@ if os.getenv("FOODAI_TEST_PROVIDER") == "deterministic":
     _model_with_tools = DeterministicCheckoutProvider().bind_tools(_tools)
 else:
     _model_with_tools = _model.bind_tools(_tools)
+_active_gemini_model = _GEMINI_MODEL
+
+
+def _empty_menu_message(state: OrderState) -> str:
+    restaurant = str(state.get("restaurant_name") or "this restaurant").strip()
+    return (
+        f"{restaurant} does not currently have any dishes on its FoodAI menu. "
+        "I cannot invent recommendations for an empty catalog. "
+        "Browse another restaurant from the Restaurants tab, or check back once "
+        "a verified menu is available."
+    )
+
+
+def _preferences_from_tool_messages(messages) -> dict | None:
+    """Best-effort parse of the latest get_my_preferences tool payload."""
+
+    for message in reversed(messages or []):
+        content = getattr(message, "content", None)
+        if not isinstance(content, str) or "preferences" not in content:
+            continue
+        try:
+            payload = json.loads(content)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        prefs = payload.get("preferences") if isinstance(payload, dict) else None
+        if isinstance(prefs, dict):
+            return prefs
+    return None
+
+
+def _preference_summary_fallback(state: OrderState) -> AIMessage | None:
+    """Answer preference-read prompts from tool results when Gemini is unavailable."""
+
+    messages = state.get("messages") or []
+    if not messages:
+        return None
+    last = messages[-1]
+    text = str(getattr(last, "content", "") or "").strip().casefold()
+    if not text:
+        # After a tool result, the last message may be the ToolMessage itself.
+        prefs = _preferences_from_tool_messages(messages)
+    elif any(
+        token in text
+        for token in ("preference", "preferences", "dietary", "spice level", "cuisine")
+    ):
+        prefs = _preferences_from_tool_messages(messages)
+    else:
+        return None
+    if not prefs:
+        return None
+    parts = []
+    for key, label in (
+        ("cuisine_preference", "cuisine"),
+        ("spice_level", "spice"),
+        ("dietary_preference", "diet"),
+        ("meal_preference", "meal"),
+        ("notes", "notes"),
+    ):
+        value = prefs.get(key)
+        if value:
+            parts.append(f"{label}: {value}")
+    if not parts:
+        return AIMessage(
+            content=(
+                "I don't have saved food preferences for your account yet. "
+                "You can set them on the Profile page."
+            )
+        )
+    return AIMessage(
+        content=(
+            "Based on your saved preferences (Gemini is temporarily unavailable): "
+            + "; ".join(parts)
+            + "."
+        )
+    )
+
+
+def _menu_search_fallback(state: OrderState) -> AIMessage | None:
+    """Answer simple dish-search prompts from the live menu when Gemini is down."""
+
+    preference_reply = _preference_summary_fallback(state)
+    if preference_reply is not None:
+        return preference_reply
+
+    messages = state.get("messages") or []
+    if not messages:
+        return None
+    last = messages[-1]
+    text = str(getattr(last, "content", "") or "").strip()
+    if not text:
+        return None
+
+    lowered = text.casefold()
+    searchish = any(
+        token in lowered
+        for token in (
+            "recommend",
+            "suggest",
+            "vegetarian",
+            "veg ",
+            "non-veg",
+            "spicy",
+            "what",
+            "which",
+            "find",
+            "search",
+            "show",
+            "menu",
+            "dish",
+            "food",
+            "biryani",
+            "paneer",
+            "dosa",
+            "rice",
+            "chicken",
+            "available",
+            "under",
+            "price",
+            "ingredient",
+            "dairy",
+            "popular",
+            "order",
+        )
+    )
+    if not searchish:
+        return None
+
+    items, error = _fetch_menu_items(state)
+    if error:
+        return AIMessage(
+            content=(
+                "I couldn't load the current menu for "
+                f"{state.get('restaurant_name') or 'this restaurant'}. {error}"
+            )
+        )
+    if not items:
+        return AIMessage(content=_empty_menu_message(state))
+
+    tokens = [
+        token
+        for token in "".join(
+            ch if ch.isalnum() or ch.isspace() else " " for ch in lowered
+        ).split()
+        if len(token) > 2
+        and token
+        not in {
+            "the",
+            "and",
+            "for",
+            "with",
+            "from",
+            "your",
+            "have",
+            "what",
+            "which",
+            "some",
+            "please",
+            "recommend",
+            "suggest",
+            "dish",
+            "dishes",
+            "food",
+            "menu",
+            "name",
+            "one",
+        }
+    ]
+
+    saved_prefs = _preferences_from_tool_messages(messages) or {}
+    dietary_pref = str(saved_prefs.get("dietary_preference") or "").casefold()
+    spice_pref = str(saved_prefs.get("spice_level") or "").casefold()
+    cuisine_pref = str(saved_prefs.get("cuisine_preference") or "").casefold()
+
+    wanted_vegetarian = (
+        (
+            "vegetarian" in lowered
+            or re.search(r"(?<![a-z])veg(?![a-z])", lowered)
+            or dietary_pref in {"vegetarian", "veg"}
+        )
+        and "non-veg" not in lowered
+        and "non vegetarian" not in lowered
+        and dietary_pref not in {"non-vegetarian", "non vegetarian", "non-veg"}
+    )
+    wanted_non_vegetarian = (
+        "non-veg" in lowered
+        or "non vegetarian" in lowered
+        or dietary_pref in {"non-vegetarian", "non vegetarian", "non-veg"}
+    )
+    budget = None
+    try:
+        from src.services.recommendation_ranking import extract_budget
+
+        budget = extract_budget(messages)
+    except Exception:
+        budget = None
+    if budget is None:
+        budget_match = re.search(
+            r"(?:under|below|less than|upto|up to)\s*(?:₹|rs\.?|rupees?)?\s*(\d+(?:\.\d+)?)",
+            lowered,
+        )
+        if budget_match:
+            try:
+                budget = float(budget_match.group(1))
+            except (TypeError, ValueError):
+                budget = None
+
+    scored: list[tuple[int, dict]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        is_vegetarian = item.get("is_vegetarian") is True
+        is_non_vegetarian = item.get("is_vegetarian") is False
+        if wanted_vegetarian and not is_vegetarian:
+            continue
+        if wanted_non_vegetarian and not is_non_vegetarian:
+            continue
+        try:
+            price = float(item.get("base_price"))
+        except (TypeError, ValueError):
+            price = None
+        if budget is not None and (price is None or price > budget):
+            continue
+        haystack = " ".join(
+            str(value)
+            for value in (
+                item.get("title"),
+                item.get("description"),
+                item.get("category"),
+                " ".join(str(tag) for tag in (item.get("tags") or [])),
+                " ".join(str(label) for label in (item.get("labels") or [])),
+                "spicy" if item.get("is_spicy") is True else "",
+            )
+            if value
+        ).casefold()
+        score = 0
+        if wanted_vegetarian and is_vegetarian:
+            score += 3
+        if wanted_non_vegetarian and is_non_vegetarian:
+            score += 3
+        if ("spicy" in lowered or spice_pref in {"hot", "spicy", "extra hot"}) and (
+            "spicy" in haystack or item.get("is_spicy") is True
+        ):
+            score += 2
+        if cuisine_pref:
+            for token in cuisine_pref.replace("-", " ").split():
+                if len(token) > 2 and token in haystack:
+                    score += 2
+        for token in tokens:
+            if token in {"vegetarian", "non", "veg", "rupees", "under", "below"}:
+                continue
+            if re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", haystack):
+                score += 2
+        if score or wanted_vegetarian or wanted_non_vegetarian or budget is not None:
+            scored.append((score, item))
+
+    scored.sort(key=lambda pair: (-pair[0], str(pair[1].get("title") or "")))
+    constrained = wanted_vegetarian or wanted_non_vegetarian or budget is not None
+    picks = [item for _score, item in scored[:3]]
+    if not picks and constrained:
+        return AIMessage(
+            content=(
+                f"I couldn't find a matching dish on the current {state.get('restaurant_name') or 'restaurant'} "
+                "menu for that request. Try a different diet, price, or dish name."
+            )
+        )
+    if not picks:
+        picks = list(items)[:3]
+    lines = []
+    for item in picks:
+        title = str(item.get("title") or "Menu item")
+        price = item.get("base_price")
+        try:
+            price_text = f" · ₹{float(price):.2f}" if price is not None else ""
+        except (TypeError, ValueError):
+            price_text = ""
+        category = str(item.get("category") or "").strip()
+        category_text = f" ({category})" if category else ""
+        lines.append(f"- {title}{category_text}{price_text}")
+
+    return AIMessage(
+        content=(
+            "The live AI model is busy right now, so I matched your request "
+            "against the current menu instead:\n"
+            + "\n".join(lines)
+            + "\nYou can add these from the menu page, or ask again in a moment."
+        )
+    )
+
+
+def _invoke_model_with_tools(model_messages):
+    """Invoke Gemini, rotating through flash aliases on retired or overloaded models."""
+
+    global _model_with_tools, _active_gemini_model
+
+    if os.getenv("FOODAI_TEST_PROVIDER") == "deterministic":
+        return _model_with_tools.invoke(model_messages)
+
+    import time
+
+    last_error = None
+    tried = []
+    for model_name in _GEMINI_MODEL_FALLBACKS:
+        if model_name in tried:
+            continue
+        tried.append(model_name)
+        if model_name != _active_gemini_model:
+            _model_with_tools = _build_gemini_model(model_name).bind_tools(_tools)
+            _active_gemini_model = model_name
+            log_event(
+                logger,
+                "agent_model_switched",
+                model=model_name,
+            )
+        for attempt in range(3):
+            try:
+                return _model_with_tools.invoke(model_messages)
+            except Exception as exc:
+                last_error = exc
+                message = str(exc).casefold()
+                retired = (
+                    "not_found" in message
+                    or "no longer available" in message
+                    or "is not found" in message
+                )
+                overloaded = (
+                    "unavailable" in message
+                    or "high demand" in message
+                    or "resource_exhausted" in message
+                    or "429" in message
+                    or "503" in message
+                )
+                log_event(
+                    logger,
+                    "agent_model_unavailable",
+                    level=logging.WARNING,
+                    model=model_name,
+                    attempt=attempt + 1,
+                    error_type=type(exc).__name__,
+                    retired=retired,
+                    overloaded=overloaded,
+                )
+                if retired:
+                    break
+                if overloaded and attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                if not overloaded:
+                    raise
+                break
+    if last_error is not None:
+        raise last_error
+    return _model_with_tools.invoke(model_messages)
 
 
 def _load_persistent_cart(state: OrderState) -> Cart:
@@ -109,13 +499,28 @@ def _load_persistent_cart(state: OrderState) -> Cart:
 
         return current_cart
 
-    with SessionLocal() as db:
-        return load_langgraph_cart(
-            db,
-            user_id=user_id,
-            restaurant_name=state["restaurant_name"],
-            subdomain=state["subdomain"],
+    try:
+        with SessionLocal() as db:
+            return load_langgraph_cart(
+                db,
+                user_id=user_id,
+                restaurant_name=state["restaurant_name"],
+                subdomain=state["subdomain"],
+            )
+    except ValueError:
+        # A cart owned by another restaurant must not abort menu Q&A.
+        # Keep an empty in-graph cart for this restaurant context.
+        logger.info(
+            "Skipping persistent cart load for subdomain=%s due to restaurant mismatch.",
+            state.get("subdomain"),
         )
+        return Cart(items=[])
+    except Exception:
+        logger.exception(
+            "Unable to load persistent cart for subdomain=%s",
+            state.get("subdomain"),
+        )
+        return Cart(items=[])
 
 
 def _load_persistent_ordering_context(
@@ -149,13 +554,20 @@ def _persist_cart(state: OrderState, cart: Cart) -> None:
     if user_id is None:
         return
 
-    with SessionLocal() as db:
-        persist_langgraph_cart(
-            db,
-            user_id=user_id,
-            restaurant_name=state["restaurant_name"],
-            subdomain=state["subdomain"],
-            cart=cart,
+    try:
+        with SessionLocal() as db:
+            persist_langgraph_cart(
+                db,
+                user_id=user_id,
+                restaurant_name=state["restaurant_name"],
+                subdomain=state["subdomain"],
+                cart=cart,
+            )
+    except Exception:
+        # Cart persistence must not swallow a successful assistant reply.
+        logger.exception(
+            "Unable to persist LangGraph cart for subdomain=%s",
+            state.get("subdomain"),
         )
 
 
@@ -323,9 +735,25 @@ def chatbot(
         )
 
         try:
-            new_output = _model_with_tools.invoke(
-                model_messages
-            )
+            # Prefer a grounded empty-catalog reply before spending time on the LLM.
+            items_probe, items_error = _fetch_menu_items(state)
+            if not items_error and not items_probe:
+                new_output = AIMessage(content=_empty_menu_message(state))
+            elif not _google_api_key_configured() and os.getenv("FOODAI_TEST_PROVIDER") != "deterministic":
+                # Still answer menu-grounded questions from the live catalog so
+                # dish lookups stay honest without Gemini.
+                new_output = _menu_search_fallback(state) or AIMessage(
+                    content=(
+                        "The generative food assistant is unavailable because "
+                        "GOOGLE_API_KEY is not configured for this environment. "
+                        "You can still browse the menu, manage your cart, and place "
+                        "orders from the regular FoodAI pages. For dish questions, "
+                        "try asking about recommendations, vegetarian options, spicy "
+                        "dishes, or a dish name from the current restaurant menu."
+                    )
+                )
+            else:
+                new_output = _invoke_model_with_tools(model_messages)
 
             log_event(
                 logger,
@@ -348,7 +776,12 @@ def chatbot(
                 error_type=type(exc).__name__,
                 duration_ms=timer.elapsed_ms,
             )
-            raise
+            new_output = _menu_search_fallback(state) or AIMessage(
+                content=(
+                    "I couldn't reach the AI model just now. Please try again in a "
+                    "moment, or continue with the menu, cart, and checkout pages."
+                )
+            )
 
     else:
         new_output = AIMessage(content=formatted_welcome_msg)
